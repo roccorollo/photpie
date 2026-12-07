@@ -1,0 +1,7 @@
+numpy==1.26.4
+scipy==1.15.2
+astropy==6.1.7
+photutils==2.0.2
+matplotlib==3.10.9
+scikit-image==0.20.0
+tomli==2.4.1; python_version < "3.11"

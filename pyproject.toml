@@ -1,0 +1,31 @@
+# Build a single installable package with five independently callable commands.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+# Read the version and dependency list from the application and its pinned requirements.
+[project]
+name = "photpie"
+description = "PSF and aperture photometry and calibration for FITS images"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dynamic = ["version", "dependencies"]
+
+# Point each installed command at its own argument parser.
+[project.scripts]
+photpie = "photpie:main"
+dostat = "photpie_lib.stat_cli:main"
+dodetect = "photpie_lib.detect_cli:main"
+getfwhm = "photpie_lib.fwhm_cli:main"
+domag = "photpie_lib.mag_cli:main"
+
+# Include application code only, with no prior releases or private FITS fixtures.
+[tool.setuptools]
+py-modules = ["photpie"]
+packages = ["photpie_lib"]
+
+[tool.setuptools.dynamic]
+version = {attr = "photpie_lib.__version__"}
+dependencies = {file = ["requirements.txt"]}
