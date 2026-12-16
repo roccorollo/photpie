@@ -70,6 +70,8 @@ class PhotometryTests(unittest.TestCase):
             self.assertEqual(settings.psf.refined_max_stars, 55)
             self.assertEqual(settings.centering.target, 'com')
             self.assertEqual(settings.centering.subtract_list, 'com')
+            self.assertEqual(settings.centering.cbox_px, 'auto')
+            self.assertIn('cbox_px = "auto"', generated.read_text())
             self.assertEqual(settings.aperture.depth_fwhm, 1.5)
             self.assertNotEqual(subprocess.run(command, cwd=folder, capture_output=True).returncode, 0)
             full_folder = folder / 'full'
@@ -96,7 +98,7 @@ class PhotometryTests(unittest.TestCase):
                 'coordinates = [1.0, 0.0]\noutput = "measurements"\nfull = true\nplot = true\n'
                 '[detection]\nthreshold_sigma = 1.7\nmin_area = 5\n'
                 '[psf]\nstamp_fwhm = 2.3\noversampling = 1\n'
-                '[centering]\ntarget = "fixed"\nstandards = "gaussian"\n'
+                '[centering]\ntarget = "fixed"\nstandards = "gaussian"\ncbox_px = 9\n'
                 '[aperture]\nradii_fwhm = []\nradii_arcsec = []\nradii_px = [5.0, 4.0]\n'
                 'annulus_inner_fwhm = 5.5\nannulus_width_fwhm = 2.5\ndepth_fwhm = 1.4\n'
                 '[calibration]\nmatch_arcsec = 0.8\nclip_sigma = 4.0\n')
@@ -132,6 +134,9 @@ class PhotometryTests(unittest.TestCase):
                 ({'detection': {'min_area': True}}, 'Invalid value'),
                 ({'psf': {'datamin': 1., 'datamax': 0.}}, 'must be less than'),
                 ({'psf': {'datamax': '50%'}}, 'Invalid value'),
+                ({'centering': {'cbox_px': 4}}, 'Invalid value'),
+                ({'centering': {'cbox_px': 7.0}}, 'Invalid value'),
+                ({'centering': {'cbox_px': 1}}, 'Invalid value'),
                 ({'centering': {'target': 'invalid'}}, 'Invalid value')):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, error):
                 config.settings(data)
@@ -239,8 +244,11 @@ class PhotometryTests(unittest.TestCase):
                 with self.subTest(run=run):
                     clean = run != 'plain'
                     full = run == 'full'
-                    out = folder / run
-                    result = subprocess.run([*common, '-o', str(out), *options], text=True, capture_output=True)
+                    # Check the default folder for the plain run and explicit paths for the others.
+                    out = folder / (run if clean else 'photpie_image')
+                    output_options = ['-o', str(out)] if clean else []
+                    result = subprocess.run([*common, *output_options, *options], cwd=folder,
+                                            text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     calibration = Table.read(out / 'calibration.ecsv')
                     psf_header = fits.getheader(out / 'psf.fits')

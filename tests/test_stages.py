@@ -20,6 +20,20 @@ from test_photpie import fixture
 
 # Exercise the published CLI with real file inputs and outputs.
 class StageTests(unittest.TestCase):
+    # Verify the automatic cutout and the full-width override for both centroid methods.
+    def test_centering_box(self):
+        data = np.ones((21, 21))
+        mask = np.zeros_like(data, dtype=bool)
+        seed = np.array([[10., 10.]])
+        for mode, estimator in (('com', 'centroid_com'), ('gaussian', 'centroid_2dg')):
+            with self.subTest(mode=mode), patch.object(psf, estimator) as centroid:
+                # Return the cutout center so the measurement must reproduce the input position.
+                centroid.side_effect = lambda cutout, mask: np.asarray(cutout.shape[::-1]) // 2
+                np.testing.assert_array_equal(psf.centers(data, mask, seed, 3.2, mode), seed)
+                self.assertEqual(centroid.call_args.args[0].shape, (9, 9))
+                np.testing.assert_array_equal(psf.centers(data, mask, seed, 3.2, mode, cbox_px=5), seed)
+                self.assertEqual(centroid.call_args.args[0].shape, (5, 5))
+
     # Show the effective exposure and independent star counts in the approved summary order.
     def test_diagnostic_summary(self):
         from matplotlib.figure import Figure

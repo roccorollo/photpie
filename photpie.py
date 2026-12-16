@@ -22,6 +22,35 @@ from photpie_lib.reporting import SUMMARY_ERRORS, TARGET_ERRORS, display_table
 STAGES = ('limits', 'calibrate', 'psf', 'inject')
 
 
+# Share the default folder name between help and the full pipeline.
+DEFAULT_OUTPUT = 'photpie_{image}'
+
+
+# Describe effective run defaults without changing argparse's suppressed defaults.
+class RunHelpFormatter(argparse.HelpFormatter):
+    # Show useful values and metadata fallbacks for the main command.
+    defaults = {
+        'zeropoint': str(config.DEFAULT_ZEROPOINT),
+        'catalog_filter': 'FITS filter',
+        'fwhm': 'measured from image',
+        'elongation': str(config.DEFAULTS.seeing.elongation),
+        'pixel_scale': 'FITS WCS',
+        'output': DEFAULT_OUTPUT.format(image='IMAGE'),
+        'saturation': 'FITS SATURATE, if present',
+        'flux_units': 'auto from FITS BUNIT',
+        'exptime': 'FITS EXPTIME',
+        'gain': 'FITS gain for counts, if present',
+        'ron': f'FITS value for counts, else {config.DEFAULT_RON} electrons',
+        'hdu': 'auto if one science HDU',
+    }
+
+    # Leave required inputs and opt-in flags free of default labels.
+    def _get_help_string(self, action):
+        help_text = super()._get_help_string(action)
+        default = self.defaults.get(action.dest)
+        return help_text if default is None else f'{help_text} [{default}]'
+
+
 # Keep the CLI and the scientific implementation independently callable.
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
@@ -31,10 +60,11 @@ def main(argv=None):
 
     # The full pipeline remains the default CLI.
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0], argument_default=argparse.SUPPRESS,
+                                     formatter_class=RunHelpFormatter,
                                      epilog='Available stages: limits, calibrate, psf, inject. '
                                             'Run photpie STAGE --help for stage options.')
     parser.add_argument('-i', '--image', type=Path, help='science FITS image')
-    parser.add_argument('-z', '--zeropoint', type=float, help='starting zeropoint for flux rates (default: 0.0)')
+    parser.add_argument('-z', '--zeropoint', type=float, help='starting zeropoint for flux rates')
     parser.add_argument('-c', '--coordinates', '--source', dest='source', action='append', nargs=2,
                         metavar=('RA', 'DEC'),
                         help='target, or contaminant then target when supplied twice')
@@ -49,7 +79,7 @@ def main(argv=None):
     parser.add_argument('-e', '--elongation', type=config.elongation_argument, metavar='MAX_OR_AUTO',
                         help='seeing major/minor axis ratio cutoff or auto')
     pixel_scale_option(parser)
-    parser.add_argument('-o', '--output', type=Path, help='new output directory (default: IMAGE_photpie)')
+    parser.add_argument('-o', '--output', type=Path, help='new output directory')
     parser.add_argument('-p', '--plot', action='store_true', help='save the combined diagnostic PNG')
     parser.add_argument('-g', '--graphics', action='store_true',
                         help='save and open the combined diagnostic PNG in the system viewer')
@@ -111,7 +141,7 @@ def main(argv=None):
     args.source = [tuple(value.strip() for value in pair) for pair in args.source]
     args.plot = args.plot or args.graphics
     if args.output is None:
-        args.output = Path(f'{image_stem(args.image)}_photpie')
+        args.output = Path(DEFAULT_OUTPUT.format(image=image_stem(args.image)))
 
     # Print the science tables and leave the full machine-readable results in the output directory.
     try:

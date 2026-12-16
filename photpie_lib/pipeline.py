@@ -61,7 +61,7 @@ def _seed_positions(detections, fwhm, elongation, isolation):
 def _measure_source(data, frame, variance, error, model, xy, detections, fwhm,
                     radii, annulus, sky_mask, zeropoint, corrections, psf_zp, aperture_zp, name, settings):
     centering = getattr(settings.centering, name)
-    xy = psf.centers(data, frame.mask, xy, fwhm, centering)
+    xy = psf.centers(data, frame.mask, xy, fwhm, centering, cbox_px=settings.centering.cbox_px)
     fitted = psf.fit(data, frame.mask, error, model, xy, fwhm, detections,
                      options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
     good = fitted[psf.usable(fitted)]
@@ -169,7 +169,8 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
     eligible = np.zeros(len(catalog), dtype=bool)
     eligible[psf_isolated] = True
     centering = settings.centering.standards
-    psf_xy = psf.centers(data, frame.mask, det_xy[index[psf_isolated]], fwhm, centering)
+    psf_xy = psf.centers(data, frame.mask, det_xy[index[psf_isolated]], fwhm, centering,
+                         cbox_px=settings.centering.cbox_px)
     fit = psf.fit(data, frame.mask, error, model, psf_xy, fwhm, det_xy, options=settings.psf,
                   isolation=settings.isolation, fixed_center=centering != 'psf')
     flux = np.full(len(catalog), np.nan)
@@ -188,8 +189,9 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
                   names=('id', 'ra_deg', 'dec_deg', 'x', 'y', 'mag_catalog', 'mag_catalog_err',
                          'match_arcsec', 'flux', 'flux_err', 'fit_flags', 'mag_psf', 'mag_input',
                          'mag_input_err', 'eligible'))
-    # Measure the eligible aperture standards independently at their detection centers.
-    aperture_xy = psf.centers(data, frame.mask, det_xy[index[aperture_isolated]], fwhm, centering)
+    # Measure the eligible aperture standards independently with the configured centering method.
+    aperture_xy = psf.centers(data, frame.mask, det_xy[index[aperture_isolated]], fwhm, centering,
+                              cbox_px=settings.centering.cbox_px)
     measured = aperture.measure(data, frame.mask, variance, aperture_xy, [radius],
                                annulus, sky_mask=sky_mask)
     aperture_flux, aperture_flux_err = np.full(len(catalog), np.nan), np.full(len(catalog), np.nan)
@@ -451,7 +453,8 @@ def run(args, *, report=print):
                              min_area=settings.detection.min_area)
     if len(removal_xy):
         centering = settings.centering.subtract_list
-        removal_centers = psf.centers(working, frame.mask, removal_xy, fwhm, centering)
+        removal_centers = psf.centers(working, frame.mask, removal_xy, fwhm, centering,
+                                      cbox_px=settings.centering.cbox_px)
         removed = psf.fit(working, frame.mask, error, model, removal_centers, fwhm, detection_xy,
                           options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
         count = int(psf.usable(removed).sum())

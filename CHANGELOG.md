@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 4.0.0
+
+- Use `photpie_IMAGE` as the default output directory. Set `-o` or `[run].output`
+  to keep a specific path in scripts.
+- Add `[centering].cbox_px` to set the centroid box width for `com` and `gaussian`.
+- Show effective defaults in square brackets in the main CLI help for options
+  with a value or automatic fallback.
+
 ## 3.0.0
 
 - Rename the package and main command to `photpie`, with `photpie.py` as

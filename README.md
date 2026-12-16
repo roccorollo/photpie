@@ -1,6 +1,6 @@
 # photpie
 
-**Version 3.0.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.0.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -36,8 +36,8 @@ photpie -i image.fits -z "$ZP" -s standards.txt \
   -c "$TARGET_RA" "$TARGET_DEC" -o photometry
 ```
 
-- Omit `-o` to save results in `IMAGE_photpie`, where `IMAGE` is the input
-  filename without its FITS extension.
+- When no output path is supplied, results go to `photpie_IMAGE` in the
+  current directory. `IMAGE` is the filename without its FITS or compression extension.
 - Standards contain `RA DEC mag mag_err`, one star per row. Use a catalog in
   the desired band and magnitude system. Comments start with `#`.
 - To subtract a contaminant, give its `-c RA DEC` pair before the target
@@ -172,7 +172,7 @@ the target. With two pairs, put the contaminant first.
 | `[detection]` | Detection threshold in filtered-image RMS and minimum area in pixels for the science and residual images. |
 | `[isolation]` | Neighbor distance for fixed-FWHM PSF seeds and new refinement stars, and minimum local peak S/N for neighbors used in fits and calibration. |
 | `[psf]` | Training-stamp pixel limits above the sky (`datamin` and `datamax`), cutout and fit widths, starting-flux aperture, sampling, iterations, and training star counts. |
-| `[centering]` | Position method for the target, standards, contaminant, and subtraction list. |
+| `[centering]` | Position method for the target, standards, contaminant, and subtraction list, plus the centroid box width. |
 | `[aperture]` | Science radii in FWHM units, arcsec, and pixels, plus calibration and depth radii and the sky annulus in FWHM units. To replace the default science radii, set unused radius lists to `[]`. An explicit inner sky radius must be outside every measured aperture, including the growth curve through 5 FWHM. |
 | `[calibration]` | Sky match tolerance, detection shape and minimum width, PSF and aperture isolation, optional catalog magnitude and error cuts, and clipping threshold. |
 
@@ -190,6 +190,10 @@ Gaussian centroid. The last two fix the PSF position at the measured centroid
 and fall back to the input or detection position when the centroid is unusable.
 The target and subtraction list default to `"com"`. Standards and the
 contaminant default to `"psf"`, and aperture standards use detection centers.
+For `"com"` and `"gaussian"`, `[centering].cbox_px` accepts the full width of
+the square centroid box as an odd integer of at least 3 pixels. The default
+`"auto"` uses `2 × max(2, ceil(FWHM in pixels)) + 1`. Image boundaries can
+clip the box.
 
 ## Reuse measurements
 

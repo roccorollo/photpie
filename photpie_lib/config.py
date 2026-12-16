@@ -69,6 +69,8 @@ SCIENCE = {
         'standards': ('psf', 'centering', 'Standard positions. Default uses detection centers for apertures.'),
         'contaminant': ('psf', 'centering', 'Position for contaminant fitting and subtraction.'),
         'subtract_list': ('com', 'centering', 'Positions for additional sources to subtract.'),
+        'cbox_px': ('auto', 'centering_box',
+                    'Full centroid box width in pixels for com and gaussian. Use "auto" or an odd integer >= 3.'),
     },
     'aperture': {
         'radii_fwhm': ((1.0, 1.5, 2.0, 2.4, 2.8, 3.2, 3.6), 'radii', 'Science apertures in FWHM units.'),
@@ -115,6 +117,8 @@ def _validate(value, rule):
         return value == 'auto' or _validate(value, 'integer')
     if rule == 'centering':
         return value in ('psf', 'fixed', 'com', 'gaussian')
+    if rule == 'centering_box':
+        return value == 'auto' or (type(value) is int and value >= 3 and value % 2 == 1)
     if rule == 'elongation':
         return value == 'auto' or _validate(value, 'ratio')
     if rule == 'radii':
