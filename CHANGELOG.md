@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 4.1.0
+
+- Preserve `[seeing].peak_sigma` when refitting a star in a larger cutout.
+- Accept whole-valued floats for integer TOML settings and fractional
+  `[psf].fit_half_width_px` with upward rounding.
+- Add optional `[centering].cbox_fwhm` for a centroid width scaled to seeing.
+- Accept custom saturation percentages such as `"3%"` for the PSF training
+  cutoff `[psf].datamax`.
+
 ## 4.0.0
 
 - Use `photpie_IMAGE` as the default output directory. Set `-o` or `[run].output`

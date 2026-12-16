@@ -12,7 +12,7 @@ from astropy.io import fits
 from astropy.table import Table
 from photutils.psf import ImagePSF
 
-from photpie_lib import PhotometryError, aperture_correction, calibration, diagnostic, fits_io, fwhm, psf, sources, upper_limits
+from photpie_lib import PhotometryError, aperture_correction, calibration, config, diagnostic, fits_io, fwhm, psf, sources, upper_limits
 from photpie_lib.pipeline import _read_noise, _variance
 from photpie_lib.reporting import quantity
 from test_photpie import fixture
@@ -20,6 +20,25 @@ from test_photpie import fixture
 
 # Exercise the published CLI with real file inputs and outputs.
 class StageTests(unittest.TestCase):
+    # A faint star requiring a larger cutout should retain the selected peak threshold.
+    def test_peak_sigma_on_refit(self):
+        # Underestimate the initial width to trigger a second fit of the noisy Gaussian.
+        y, x = np.indices((61, 61))
+        image = 100 + 8.5 * np.exp(-((x - 30)**2 + (y - 30)**2) / (2 * 1.8**2))
+        image += np.random.default_rng(0).normal(size=image.shape)
+        args = (image, np.zeros_like(x), 1, np.array([30., 30.]), 3., 14, 1.)
+
+        # Exercise distinct thresholds so a fixed value cannot pass the refit check.
+        for threshold in (5.5, 6., 7.25):
+            with self.subTest(threshold=threshold), patch.object(
+                    fwhm, 'stellar_profile_fwhm', wraps=fwhm.stellar_profile_fwhm) as fit:
+                result = fit(*args, peak_sigma=threshold)
+                self.assertEqual([call.kwargs['peak_sigma'] for call in fit.call_args_list], [threshold] * 2)
+                self.assertIsNotNone(result)
+
+        # The default threshold still rejects this star.
+        self.assertIsNone(fwhm.stellar_profile_fwhm(*args))
+
     # Verify the automatic cutout and the full-width override for both centroid methods.
     def test_centering_box(self):
         data = np.ones((21, 21))
@@ -33,6 +52,11 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(centroid.call_args.args[0].shape, (9, 9))
                 np.testing.assert_array_equal(psf.centers(data, mask, seed, 3.2, mode, cbox_px=5), seed)
                 self.assertEqual(centroid.call_args.args[0].shape, (5, 5))
+
+                # Test fractional widths, exact odd sizes, even sizes and the minimum.
+                for width, factor, size in [(3.2, 1.5, 5), (5, 1, 5), (4, 1.5, 7), (2, 1, 3)]:
+                    psf.centers(data, mask, seed, width, mode, cbox_fwhm=factor)
+                    self.assertEqual(centroid.call_args.args[0].shape, (size, size))
 
     # Show the effective exposure and independent star counts in the approved summary order.
     def test_diagnostic_summary(self):
@@ -236,7 +260,9 @@ class StageTests(unittest.TestCase):
     # Verify automatic, explicit, and disabled PSF-only upper thresholds.
     def test_psf_training_datamax(self):
         self.assertAlmostEqual(psf.training_datamax('20%', 49966.46404637), 9993.292809274)
-        self.assertIsNone(psf.training_datamax('20%', None))
+        self.assertAlmostEqual(psf.training_datamax('3%', 50000.), 1500.)
+        self.assertAlmostEqual(psf.training_datamax('3.5%', 50000.), 1750.)
+        self.assertIsNone(psf.training_datamax('3%', None))
         self.assertIsNone(psf.training_datamax('20%', 0.))
         self.assertIsNone(psf.training_datamax('off', 50000.))
         self.assertEqual(psf.training_datamax(12000., None), 12000.)
@@ -392,3 +418,10 @@ class StageTests(unittest.TestCase):
             fitted = psf.fit(signal, quality != 0, np.ones_like(signal), model, xy, width)
             self.assertTrue(psf.usable(fitted)[0])
             self.assertAlmostEqual(fitted['flux_fit'][0], amplitude, places=5)
+
+            # Exercise the pixel branch with the real fitter and inspect its input shape.
+            options = config.settings({'psf': {'fit_half_width_px': 3.5, 'fit_transition_px': width}}).psf
+            with patch.object(psf, 'PSFPhotometry', wraps=psf.PSFPhotometry) as fitter:
+                fitted = psf.fit(signal, quality != 0, np.ones_like(signal), model, xy, width, options=options)
+                self.assertEqual(fitter.call_args.args[1], 9)
+                self.assertTrue(psf.usable(fitted)[0])

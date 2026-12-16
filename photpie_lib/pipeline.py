@@ -13,7 +13,7 @@ from astropy.table import Table
 from photutils.psf import ImagePSF
 
 from . import PhotometryError, __version__
-from .config import DEFAULTS, DEFAULT_PSF_DATAMAX, DEFAULT_RON
+from .config import DEFAULTS, DEFAULT_RON, datamax_percentage
 from .reporting import SUMMARY_ERRORS, display_table, quantity
 from . import aperture, aperture_correction, calibration, catalog, fits_io, fwhm as seeing, psf, sources, upper_limits
 
@@ -61,7 +61,8 @@ def _seed_positions(detections, fwhm, elongation, isolation):
 def _measure_source(data, frame, variance, error, model, xy, detections, fwhm,
                     radii, annulus, sky_mask, zeropoint, corrections, psf_zp, aperture_zp, name, settings):
     centering = getattr(settings.centering, name)
-    xy = psf.centers(data, frame.mask, xy, fwhm, centering, cbox_px=settings.centering.cbox_px)
+    xy = psf.centers(data, frame.mask, xy, fwhm, centering,
+                     cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
     fitted = psf.fit(data, frame.mask, error, model, xy, fwhm, detections,
                      options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
     good = fitted[psf.usable(fitted)]
@@ -170,7 +171,7 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
     eligible[psf_isolated] = True
     centering = settings.centering.standards
     psf_xy = psf.centers(data, frame.mask, det_xy[index[psf_isolated]], fwhm, centering,
-                         cbox_px=settings.centering.cbox_px)
+                         cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
     fit = psf.fit(data, frame.mask, error, model, psf_xy, fwhm, det_xy, options=settings.psf,
                   isolation=settings.isolation, fixed_center=centering != 'psf')
     flux = np.full(len(catalog), np.nan)
@@ -191,7 +192,7 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
                          'mag_input_err', 'eligible'))
     # Measure the eligible aperture standards independently with the configured centering method.
     aperture_xy = psf.centers(data, frame.mask, det_xy[index[aperture_isolated]], fwhm, centering,
-                              cbox_px=settings.centering.cbox_px)
+                              cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
     measured = aperture.measure(data, frame.mask, variance, aperture_xy, [radius],
                                annulus, sky_mask=sky_mask)
     aperture_flux, aperture_flux_err = np.full(len(catalog), np.nan), np.full(len(catalog), np.nan)
@@ -342,10 +343,11 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
                f'{quantity(shape.minimum)} <= major/minor < {quantity(shape.maximum)}, nearest neighbor farther '
                f'than {quantity(settings.isolation.training_fwhm * fwhm)} px.')
     report(f'Initial PSF: {len(seeds)} candidates for at most {settings.psf.initial_max_stars} PSF cutouts.')
+    percent_cutoff = datamax_percentage(datamax_setting) is not None
     if datamax is not None:
-        source = f'{DEFAULT_PSF_DATAMAX} of saturation' if datamax_setting == DEFAULT_PSF_DATAMAX else 'explicit'
+        source = f'{datamax_setting} of saturation' if percent_cutoff else 'explicit'
         report(f'PSF training datamax: {quantity(datamax)} input units above the sky ({source}).')
-    elif datamax_setting == DEFAULT_PSF_DATAMAX:
+    elif percent_cutoff:
         report('PSF training datamax: unavailable (no positive saturation level).')
 
     # Construct a second PSF on neighbor-cleaned data, with an explicit initial-model fallback.
@@ -454,7 +456,7 @@ def run(args, *, report=print):
     if len(removal_xy):
         centering = settings.centering.subtract_list
         removal_centers = psf.centers(working, frame.mask, removal_xy, fwhm, centering,
-                                      cbox_px=settings.centering.cbox_px)
+                                      cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
         removed = psf.fit(working, frame.mask, error, model, removal_centers, fwhm, detection_xy,
                           options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
         count = int(psf.usable(removed).sum())

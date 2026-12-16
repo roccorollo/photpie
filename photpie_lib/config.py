@@ -15,20 +15,19 @@ DEFAULT_RON = 1.0
 DEFAULT_PSF_DATAMAX = '20%'
 
 
-# Link the file's run settings to the existing argument parser and its validation.
+# Pair each run setting's validation rule with an independent template example.
 RUN_OPTIONS = {
-    'image': ('--image', 'image.fits'), 'zeropoint': ('--zeropoint', DEFAULT_ZEROPOINT),
-    'coordinates': ('--coordinates', [['RA', 'DEC']]),
-    'standards': ('--standards', 'standards.txt'), 'getcat': ('--getcat', False),
-    'catalog_filter': ('--catalog-filter', 'r'), 'fwhm': ('--fwhm', 3.0),
-    'pixel_scale': ('--pixel-scale', 0.25), 'output': ('--output', 'photometry'),
-    'subtract_list': ('--subtract-list', 'remove.txt'), 'saturation': ('--saturation', 50000.0),
-    'flux_units': ('--flux-units', 'auto'), 'exptime': ('--exptime', 60.0),
-    'gain': ('--gain', 1.0), 'ron': ('--ron', DEFAULT_RON), 'no_deblend': ('--no-deblend', False),
-    'hdu': ('--hdu', 0), 'full': ('--full', False),
-    'plot': ('--plot', False), 'graphics': ('--graphics', False),
+    'image': ('path', 'image.fits'), 'zeropoint': ('finite', DEFAULT_ZEROPOINT),
+    'coordinates': ('coordinates', [['RA', 'DEC']]),
+    'standards': ('path', 'standards.txt'), 'getcat': ('flag', False),
+    'catalog_filter': ('text', 'r'), 'fwhm': ('finite', 3.0),
+    'pixel_scale': ('finite', 0.25), 'output': ('path', 'photometry'),
+    'subtract_list': ('path', 'remove.txt'), 'saturation': ('finite', 50000.0),
+    'flux_units': ('text', 'auto'), 'exptime': ('finite', 60.0),
+    'gain': ('finite', 1.0), 'ron': ('finite', DEFAULT_RON), 'no_deblend': ('flag', False),
+    'hdu': ('hdu', 0), 'full': ('flag', False),
+    'plot': ('flag', False), 'graphics': ('flag', False),
 }
-PATH_OPTIONS = {'image', 'standards', 'output', 'subtract_list'}
 
 
 # Define the science defaults together with their accepted values and template comments.
@@ -52,11 +51,12 @@ SCIENCE = {
     'psf': {
         'datamin': (None, 'finite', 'Minimum allowed pixel value above the sky in training stamps.'),
         'datamax': (DEFAULT_PSF_DATAMAX, 'datamax',
-                    'Maximum sky-subtracted pixel value in PSF training stamps. Choose "20%" of saturation, a number, or "off".'),
+                    'Maximum sky-subtracted pixel value in PSF training stamps. '
+                    'Use a number, a quoted percentage of saturation from "0%" to "100%", or "off".'),
         'stamp_fwhm': (2.0, 'positive', 'Training and rendering half-width multiplier.'),
         'stamp_padding_px': (1.0, 'nonnegative', 'Added half-width before rounding up to whole pixels.'),
         'fit_half_width_fwhm': (0.9, 'positive', 'Fit half-width multiplier for seeing above the fit-width transition.'),
-        'fit_half_width_px': (3, 'integer', 'Fit half-width in pixels at or below fit_transition_px.'),
+        'fit_half_width_px': (3, 'positive', 'Fit half-width in pixels at or below fit_transition_px. Rounded up.'),
         'fit_transition_px': (3.0, 'positive', 'FWHM in pixels where the fit width switches to seeing units.'),
         'flux_aperture_fwhm': (2.0, 'positive', 'Starting-flux circular aperture radius.'),
         'max_iters': (5, 'integer', 'Maximum ePSF construction iterations.'),
@@ -71,6 +71,8 @@ SCIENCE = {
         'subtract_list': ('com', 'centering', 'Positions for additional sources to subtract.'),
         'cbox_px': ('auto', 'centering_box',
                     'Full centroid box width in pixels for com and gaussian. Use "auto" or an odd integer >= 3.'),
+        'cbox_fwhm': (None, 'positive',
+                      'Full centroid width in FWHM. Leave cbox_px on "auto". Round up to odd pixels, minimum 3.'),
     },
     'aperture': {
         'radii_fwhm': ((1.0, 1.5, 2.0, 2.4, 2.8, 3.2, 3.6), 'radii', 'Science apertures in FWHM units.'),
@@ -104,13 +106,29 @@ FULL_TEMPLATE_FIELDS = {
 }
 
 
+# Read a saturation percentage while keeping absolute pixel cutoffs numeric.
+def datamax_percentage(value):
+    if not isinstance(value, str) or not value.endswith('%'):
+        return None
+    try:
+        percent = float(value[:-1])
+    except ValueError:
+        return None
+    return percent if 0 <= percent <= 100 else None
+
+
+# Normalize only exact whole floats for settings that require discrete counts or indices.
+def _whole(value):
+    return int(value) if type(value) is float and value.is_integer() else value
+
+
 # Use strict type checks so boolean and nonfinite TOML values cannot become numeric settings.
 def _validate(value, rule):
     number = type(value) in (float, int) and isfinite(value)
     if rule == 'finite':
         return number
     if rule == 'datamax':
-        return number or value in (DEFAULT_PSF_DATAMAX, 'off')
+        return number or value == 'off' or datamax_percentage(value) is not None
     if rule in ('integer', 'stars'):
         return type(value) is int and value >= (3 if rule == 'stars' else 1)
     if rule == 'sampling':
@@ -136,15 +154,18 @@ def settings(data=None):
         supplied = data.get(section, {})
         if not isinstance(supplied, dict):
             raise PhotometryError(f'[{section}] must be a TOML table')
+        # Normalize discrete inputs before validation without modifying the caller's table.
+        values = {key: spec[0] for key, spec in fields.items()}
         for key, value in supplied.items():
             if key not in fields:
                 raise PhotometryError(f'Unknown setting {section}.{key}')
-            if not _validate(value, fields[key][1]):
-                raise PhotometryError(f'Invalid value for {section}.{key}: {value!r} ({fields[key][1]} required)')
-        values = {key: supplied.get(key, spec[0]) for key, spec in fields.items()}
-        for key, (_, rule, _) in fields.items():
-            if rule == 'radii':
-                values[key] = tuple(values[key])
+            _, rule, description = fields[key]
+            if rule in ('integer', 'stars', 'sampling', 'centering_box'):
+                value = _whole(value)
+            if not _validate(value, rule):
+                detail = description if rule == 'datamax' else f'{rule} required'
+                raise PhotometryError(f'Invalid value for {section}.{key}: {value!r} ({detail})')
+            values[key] = tuple(value) if rule == 'radii' else value
         result[section] = SimpleNamespace(**values)
 
     # Validate settings whose meaning depends on another value in the same section.
@@ -152,6 +173,9 @@ def settings(data=None):
         low, high = (getattr(result[section], field) for field in (lower, upper))
         if low is not None and type(high) in (float, int) and low >= high:
             raise PhotometryError(f'{section}.{lower} must be less than {section}.{upper}')
+    centering = result['centering']
+    if centering.cbox_fwhm is not None and centering.cbox_px != 'auto':
+        raise PhotometryError('Leave centering.cbox_px on "auto" when using centering.cbox_fwhm')
     apertures = result['aperture']
     if not any((apertures.radii_fwhm, apertures.radii_arcsec, apertures.radii_px)):
         raise PhotometryError('Configure at least one science aperture radius')
@@ -178,23 +202,25 @@ def _run_arguments(run, directory):
     for key, value in run.items():
         if key not in RUN_OPTIONS:
             raise PhotometryError(f'Unknown setting run.{key}')
-        flag, example = RUN_OPTIONS[key]
-        if isinstance(example, bool) and type(value) is bool:
+        # Long CLI names use hyphens where the TOML keys use underscores.
+        flag = '--' + key.replace('_', '-')
+        rule, _ = RUN_OPTIONS[key]
+        if rule == 'hdu':
+            value = _whole(value)
+        if rule == 'flag' and type(value) is bool:
             if value:
                 arguments.append(flag)
-        elif key == 'coordinates' and isinstance(value, list):
+        elif rule == 'coordinates' and isinstance(value, list):
             # Accept a single pair or the same ordered pair list used by repeated -c.
             pairs = [value] if len(value) == 2 and not isinstance(value[0], list) else value
             for pair in pairs:
                 if not isinstance(pair, list) or len(pair) != 2 or any(type(item) not in (str, int, float) for item in pair):
                     raise PhotometryError('run.coordinates must give [RA, DEC] or a list of coordinate pairs')
                 arguments.extend((flag, *map(str, pair)))
-        elif key in PATH_OPTIONS and isinstance(value, str) and value.strip():
-            arguments.extend((flag, str(directory / value)))
-        elif key == 'hdu' and type(value) in (int, str):
-            arguments.extend((flag, str(value)))
-        elif ((isinstance(example, float) and _validate(value, 'finite'))
-              or (isinstance(example, str) and key not in PATH_OPTIONS and isinstance(value, str) and value.strip())):
+        elif rule in ('path', 'text') and isinstance(value, str) and value.strip():
+            arguments.extend((flag, str(directory / value) if rule == 'path' else value))
+        elif ((rule == 'hdu' and type(value) in (int, str))
+              or (rule == 'finite' and _validate(value, rule))):
             arguments.extend((flag, str(value)))
         else:
             raise PhotometryError(f'Invalid value for run.{key}: {value!r}')
@@ -224,7 +250,7 @@ def write_template(path=Path('photpie.toml'), *, full=False):
     for key, (_, example) in RUN_OPTIONS.items():
         lines.append(f'# {key} = {json.dumps(example)}')
     # Show examples for optional settings without enabling them.
-    examples = {'datamin': -100.0, 'annulus_inner_fwhm': 5.5,
+    examples = {'cbox_fwhm': 1.5, 'datamin': -100.0, 'annulus_inner_fwhm': 5.5,
                 'min_area': 5, 'aperture_isolation_fwhm': 4.0, 'min_mag': 15.0,
                 'max_mag': 21.0, 'max_catalog_error': 0.1, 'match_arcsec': 1.0}
     for section, fields in SCIENCE.items():

@@ -260,7 +260,7 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
     if (grow_cutout and radius < 1.8*fitted_width and
             min(int(max_radius), int(np.ceil(2*fitted_width))) > radius):
         return stellar_profile_fwhm(image, labels, label, position, fitted_width, max_radius,
-                                    fallback_noise, grow_cutout=False, selection=selection,
+                                    fallback_noise, grow_cutout=False, selection=selection, peak_sigma=peak_sigma,
                                     covariance=np.array([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
                                     if extended_shape else None)
     if valid.sum() <= int(fitted_width+1)**2:

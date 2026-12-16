@@ -1,6 +1,6 @@
 # photpie
 
-**Version 4.0.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.1.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -179,10 +179,12 @@ the target. With two pairs, put the contaminant first.
 Both PSF training passes use the fixed elongation cutoff or the interval
 learned by `elongation = "auto"`.
 
-`[psf].datamax = "20%"` caps PSF training pixels above the sky at 20% of
-the FITS `SATURATE` value or the supplied `--saturation` value. Without a
-positive saturation value, the upper training cutoff is unset. Set a numeric
-`datamax` to supply a PSF-only limit or use `"off"` to disable it.
+`[psf].datamax` defaults to `"20%"`. A quoted percentage from `"0%"` to
+`"100%"` caps PSF training pixels above the sky at that fraction of the
+FITS `SATURATE` value or the supplied `--saturation` value. A percentage
+requires positive saturation metadata or a positive override to take effect.
+Set a numeric `datamax` for an absolute PSF-only limit or use `"off"` to
+disable it.
 
 Centering methods are `"psf"` for free PSF centering, `"fixed"` for input or
 detection positions, `"com"` for center of mass, and `"gaussian"` for a 2-D
@@ -193,7 +195,14 @@ contaminant default to `"psf"`, and aperture standards use detection centers.
 For `"com"` and `"gaussian"`, `[centering].cbox_px` accepts the full width of
 the square centroid box as an odd integer of at least 3 pixels. The default
 `"auto"` uses `2 × max(2, ceil(FWHM in pixels)) + 1`. Image boundaries can
-clip the box.
+clip the box. To scale the full width with seeing, leave `cbox_px = "auto"`
+and set `cbox_fwhm = 1.5` for 1.5 × FWHM. The width rounds up to an odd
+number of pixels, with a minimum of 3.
+
+Integer TOML settings including the HDU index accept whole values such as
+`3.0`. The PSF fit uses a separate half-width. At or below `fit_transition_px`,
+`[psf].fit_half_width_px` accepts positive fractions and rounds up to whole
+pixels before fitting. For example, 3.5 gives a 9 × 9 fit.
 
 ## Reuse measurements
 

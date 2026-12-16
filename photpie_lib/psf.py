@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 
 from .reporting import quantity
 from . import PhotometryError
-from .config import DEFAULTS, DEFAULT_PSF_DATAMAX
+from .config import DEFAULTS, datamax_percentage
 from .fwhm import ElongationSelection
 from .sources import detect, merge_positions, nearest_neighbor_distance, positions, significant_peaks
 
@@ -27,10 +27,11 @@ def _box(radius):
 def training_datamax(value, saturation):
     if value == 'off':
         return None
-    if value == DEFAULT_PSF_DATAMAX:
+    percent = datamax_percentage(value)
+    if percent is not None:
         if saturation is None or not np.isfinite(saturation) or saturation <= 0:
             return None
-        return float(value[:-1]) / 100 * saturation
+        return percent / 100 * saturation
     return value
 
 
@@ -89,12 +90,19 @@ def usable(table):
 
 
 # Estimate alternate centers in a masked cutout and keep the seed when the solution is implausible.
-def centers(data, mask, selected, fwhm, mode, *, cbox_px=DEFAULTS.centering.cbox_px):
+def centers(data, mask, selected, fwhm, mode, *, cbox_px=DEFAULTS.centering.cbox_px,
+            cbox_fwhm=DEFAULTS.centering.cbox_fwhm):
     if mode in ('fixed', 'psf'):
         return selected
     measured = selected.copy()
     # Convert the configured full width to a radius, or derive it from the seeing.
-    radius = max(2, int(np.ceil(fwhm))) if cbox_px == 'auto' else cbox_px // 2
+    if cbox_fwhm is not None:
+        # Select the smallest odd width covering the requested span, at least 3 pixels.
+        radius = max(1, int(np.ceil((cbox_fwhm * fwhm - 1) / 2)))
+    elif cbox_px == 'auto':
+        radius = max(2, int(np.ceil(fwhm)))
+    else:
+        radius = cbox_px // 2
     limit = max(1., .45 * fwhm)
     ny, nx = data.shape
     centroid = centroid_com if mode == 'com' else centroid_2dg

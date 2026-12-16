@@ -97,8 +97,8 @@ class PhotometryTests(unittest.TestCase):
                 '[run]\nimage = "image.fits"\nstandards = "standards.txt"\nzeropoint = 20.0\n'
                 'coordinates = [1.0, 0.0]\noutput = "measurements"\nfull = true\nplot = true\n'
                 '[detection]\nthreshold_sigma = 1.7\nmin_area = 5\n'
-                '[psf]\nstamp_fwhm = 2.3\noversampling = 1\n'
-                '[centering]\ntarget = "fixed"\nstandards = "gaussian"\ncbox_px = 9\n'
+                '[psf]\nstamp_fwhm = 2.3\noversampling = 1\ndatamax = "3%"\n'
+                '[centering]\ntarget = "fixed"\nstandards = "gaussian"\ncbox_fwhm = 2.0\n'
                 '[aperture]\nradii_fwhm = []\nradii_arcsec = []\nradii_px = [5.0, 4.0]\n'
                 'annulus_inner_fwhm = 5.5\nannulus_width_fwhm = 2.5\ndepth_fwhm = 1.4\n'
                 '[calibration]\nmatch_arcsec = 0.8\nclip_sigma = 4.0\n')
@@ -125,7 +125,25 @@ class PhotometryTests(unittest.TestCase):
             self.assertIn('threshold 1.7x filtered RMS', result.stderr)
             self.assertIn('major/minor < 1.29', result.stderr)
             self.assertIn('New stars require 1 <= major/minor < 1.29.', result.stderr)
-            self.assertIn('input units above the sky (20% of saturation)', result.stderr)
+            self.assertIn('PSF training datamax: 1.5e+03 input units above the sky (3% of saturation)', result.stderr)
+
+    # Verify whole floats become integers without silently rounding fractional counts.
+    def test_integer_settings(self):
+        for section, keys in [('seeing', ('min_area', 'min_stars')), ('detection', ('min_area',)),
+                              ('psf', ('max_iters', 'oversampling', 'initial_max_stars', 'refined_max_stars')),
+                              ('centering', ('cbox_px',))]:
+            for key in keys:
+                with self.subTest(section=section, key=key):
+                    settings = config.settings({section: {key: 3.0}})
+                    self.assertIs(type(getattr(getattr(settings, section), key)), int)
+                    with self.assertRaises(ValueError):
+                        config.settings({section: {key: 3.5}})
+
+        # HDU indices reach the CLI as integer strings, while names stay intact.
+        for value, expected in [(3.0, '3'), ('SCI', 'SCI')]:
+            self.assertEqual(config._run_arguments({'hdu': value}, Path()), ['--hdu', expected])
+        with self.assertRaises(ValueError):
+            config._run_arguments({'hdu': 3.5}, Path())
 
     # Reject misspellings and unsupported numeric values rather than silently ignoring them.
     def test_invalid_config(self):
@@ -133,9 +151,17 @@ class PhotometryTests(unittest.TestCase):
                 ({'seeing': {'isolation_width': 2.}}, 'Unknown setting seeing.isolation_width'),
                 ({'detection': {'min_area': True}}, 'Invalid value'),
                 ({'psf': {'datamin': 1., 'datamax': 0.}}, 'must be less than'),
-                ({'psf': {'datamax': '50%'}}, 'Invalid value'),
+                ({'psf': {'datamax': '-3%'}}, 'Invalid value'),
+                ({'psf': {'datamax': '101%'}}, 'Invalid value'),
+                ({'psf': {'datamax': 'nan%'}}, 'Invalid value'),
+                ({'psf': {'datamax': 'three%'}}, 'Invalid value'),
                 ({'centering': {'cbox_px': 4}}, 'Invalid value'),
-                ({'centering': {'cbox_px': 7.0}}, 'Invalid value'),
+                ({'centering': {'cbox_px': 7.5}}, 'Invalid value'),
+                ({'centering': {'cbox_px': 7, 'cbox_fwhm': 1.5}}, 'auto'),
+                ({'centering': {'cbox_fwhm': 0}}, 'Invalid value'),
+                ({'psf': {'fit_half_width_px': 0}}, 'Invalid value'),
+                ({'seeing': {'isolation_widths': 0}}, 'Invalid value'),
+                ({'isolation': {'training_fwhm': 0.0}}, 'Invalid value'),
                 ({'centering': {'cbox_px': 1}}, 'Invalid value'),
                 ({'centering': {'target': 'invalid'}}, 'Invalid value')):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, error):
