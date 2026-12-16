@@ -6,6 +6,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.nddata import NDData
 from astropy.table import Table, vstack
+from photutils.aperture import CircularAperture
 from photutils.centroids import centroid_2dg, centroid_com
 from photutils.datasets import make_model_image
 from photutils.psf import EPSFBuilder, ImagePSF, PSFPhotometry, SourceGrouper, extract_stars
@@ -67,7 +68,7 @@ def build(data, mask, candidates, fwhm, limit, *, datamin=None, datamax=None, op
     if oversampling == 'auto':
         oversampling = 2 if np.min(phase_counts) >= 2 else 1
     try:
-        # Keep a compact model and normalize it over the available stamp.
+        # Build the empirical profile before explicitly setting its flux scale.
         model, fitted = EPSFBuilder(oversampling=oversampling, maxiters=options.max_iters, progress_bar=False,
                                    norm_radius=radius)(stars)
     except ValueError as error:
@@ -78,8 +79,34 @@ def build(data, mask, candidates, fwhm, limit, *, datamin=None, datamax=None, op
                 and np.linalg.norm(star.center - seeds[star.id_label - 1]) <= .55 * fwhm]
     if len(accepted) < 3 or len(accepted) < len(seeds) / 2 or not np.isfinite(model.data).all():
         raise PhotometryError('Too few stable PSF profiles or an invalid PSF model')
+
+    # Keep the original amplitude convention during iterative neighbor removal.
     model.meta['stamp_radius_px'] = radius
     return model, np.asarray([star.center for star in accepted]), np.asarray([star.flux for star in accepted])
+
+
+# Normalize a trained profile and return the matching conversion for its fitted amplitudes.
+def normalize(model, norm_radius):
+    # Reject clipped apertures and require the square sampling used for training.
+    if norm_radius > model.meta['stamp_radius_px']:
+        raise PhotometryError('PSF normalization aperture exceeds the stamp. Increase psf.stamp_fwhm '
+                              'or decrease psf.normalization_fwhm.')
+    oversampling = model.oversampling[0]
+    if oversampling != model.oversampling[1]:
+        raise PhotometryError('PSF normalization requires equal sampling on both axes')
+
+    # Integrate at the model origin, converting oversampled cell areas to image pixels.
+    aperture = CircularAperture(model.origin, r=norm_radius * oversampling)
+    enclosed, _ = aperture.do_photometry(model.data, method='exact')
+    scale = enclosed[0] / oversampling**2
+    if not np.isfinite(scale) or scale <= 0:
+        raise PhotometryError('PSF normalization requires positive finite enclosed flux')
+
+    # Rebuild the interpolator and rescale training amplitudes to preserve their model images.
+    normalized = ImagePSF(model.data / scale, origin=model.origin, oversampling=model.oversampling,
+                          fill_value=model.fill_value)
+    normalized.meta.update(model.meta, normalization_radius_px=norm_radius)
+    return normalized, scale
 
 
 # Retain flux estimates with usable fit coordinates and a positive model amplitude.
@@ -218,6 +245,8 @@ def write_model(path, model, fwhm):
                           'PSFFILL': float(model.fill_value), 'FWHMPIX': float(fwhm)})
     if 'stamp_radius_px' in model.meta:
         header['PSFHWID'] = model.meta['stamp_radius_px']
+    if 'normalization_radius_px' in model.meta:
+        header['PSFNORM'] = (model.meta['normalization_radius_px'], 'Unit-flux aperture radius in image pixels')
     fits.writeto(path, model.data, header, checksum=True)
 
 
@@ -236,6 +265,9 @@ def read_model(path, fwhm=None):
                      origin=origin, fill_value=header.get('PSFFILL', 0.0))
     if header.get('PSFHWID', 0) > 0:
         model.meta['stamp_radius_px'] = int(header['PSFHWID'])
+    # Saved amplitudes already use the original model scale, including older unmarked files.
+    if 'PSFNORM' in header:
+        model.meta['normalization_radius_px'] = header['PSFNORM']
     return model, fwhm
 
 

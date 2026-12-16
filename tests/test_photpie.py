@@ -62,6 +62,7 @@ class PhotometryTests(unittest.TestCase):
             tokens, settings = config.load(generated)
             self.assertEqual(tokens, [])
             self.assertEqual(settings.psf.flux_aperture_fwhm, 2.)
+            self.assertEqual(settings.psf.normalization_fwhm, 2.)
             self.assertEqual(settings.psf.datamax, '20%')
             self.assertIn('datamax = "20%"', generated.read_text())
             self.assertEqual(settings.seeing.min_area, 9)
@@ -97,7 +98,7 @@ class PhotometryTests(unittest.TestCase):
                 '[run]\nimage = "image.fits"\nstandards = "standards.txt"\nzeropoint = 20.0\n'
                 'coordinates = [1.0, 0.0]\noutput = "measurements"\nfull = true\nplot = true\n'
                 '[detection]\nthreshold_sigma = 1.7\nmin_area = 5\n'
-                '[psf]\nstamp_fwhm = 2.3\noversampling = 1\ndatamax = "3%"\n'
+                '[psf]\nstamp_fwhm = 2.3\nnormalization_fwhm = 1.75\noversampling = 1\ndatamax = "3%"\n'
                 '[centering]\ntarget = "fixed"\nstandards = "gaussian"\ncbox_fwhm = 2.0\n'
                 '[aperture]\nradii_fwhm = []\nradii_arcsec = []\nradii_px = [5.0, 4.0]\n'
                 'annulus_inner_fwhm = 5.5\nannulus_width_fwhm = 2.5\ndepth_fwhm = 1.4\n'
@@ -121,6 +122,8 @@ class PhotometryTests(unittest.TestCase):
             self.assertEqual(calibration.meta['match_radius_mode'], 'fixed')
             self.assertAlmostEqual(calibration.meta['clip_sigma'], 4.)
             self.assertAlmostEqual(limits.meta['radius_px'], 1.4 * fwhm)
+            for name in ('psf_initial.fits', 'psf.fits'):
+                self.assertAlmostEqual(fits.getval(output / name, 'PSFNORM'), 1.75 * fwhm)
             self.assertEqual(model_header['PSFHWID'], int(np.ceil(2.3 * fwhm + 1)))
             self.assertIn('threshold 1.7x filtered RMS', result.stderr)
             self.assertIn('major/minor < 1.29', result.stderr)

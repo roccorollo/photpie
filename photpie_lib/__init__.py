@@ -1,7 +1,7 @@
 """Software for PSF photometry and photometric calibration."""
 
 # Expose the release version to the command and packaged modules.
-__version__ = '4.1.0'
+__version__ = '4.2.0'
 
 
 # Describe expected input or measurement errors to command-line users.

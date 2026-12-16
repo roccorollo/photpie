@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 4.2.0
+
+- Normalize new PSFs to unit flux within `[psf].normalization_fwhm` × FWHM
+  (default 2). Save the radius in `PSFNORM`. Raw PSF fluxes and zeropoints
+  can change together. Previously saved models retain their original scale.
+
 ## 4.1.0
 
 - Preserve `[seeing].peak_sigma` when refitting a star in a larger cutout.

@@ -1,6 +1,6 @@
 # photpie
 
-**Version 4.1.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.2.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -127,6 +127,15 @@ starting and fitted aperture zeropoints, with the aperture correction when avail
   `ceil(2 × FWHM + 1)` pixels. The fit half-width is 3 pixels for FWHM up
   to 3 pixels and `ceil(0.9 × FWHM)` otherwise. The fit starts from the flux
   inside a circular aperture of radius 2 FWHM. The PSF is constant across the field.
+- Both PSF training passes normalize the model to unit flux inside a circular
+  radius of `[psf].normalization_fwhm` × FWHM (default 2). The aperture must
+  fit within the stamp half-width. The separate `flux_aperture_fwhm` sets
+  only the starting flux for the fit. `PSFNORM` records the normalization
+  radius in image pixels in the PSF FITS header. The integral is defined on
+  the model grid with oversampling accounted for. Pixel sampling and masking
+  can change the aperture sum measured on an injected image.
+  Use the PSF zeropoint derived with the same model. Older models retain
+  their original flux scale.
 - Limits report catalog depth at bracketed magnitude errors and empirical
   local depth from blank apertures. The propagated error at a given S/N is
   `(2.5 / ln(10)) / SNR`.
@@ -171,7 +180,7 @@ the target. With two pairs, put the contaminant first.
 | `[seeing]` | Elongation cutoff or `"auto"`, detection and peak thresholds in sky RMS, minimum segmented area and accepted star count, and isolation in units of each star's width. CLI `-e/--elongation` overrides the file. |
 | `[detection]` | Detection threshold in filtered-image RMS and minimum area in pixels for the science and residual images. |
 | `[isolation]` | Neighbor distance for fixed-FWHM PSF seeds and new refinement stars, and minimum local peak S/N for neighbors used in fits and calibration. |
-| `[psf]` | Training-stamp pixel limits above the sky (`datamin` and `datamax`), cutout and fit widths, starting-flux aperture, sampling, iterations, and training star counts. |
+| `[psf]` | Training-stamp pixel limits above the sky (`datamin` and `datamax`), cutout and fit widths, normalization and starting-flux apertures, sampling, iterations, and training star counts. |
 | `[centering]` | Position method for the target, standards, contaminant, and subtraction list, plus the centroid box width. |
 | `[aperture]` | Science radii in FWHM units, arcsec, and pixels, plus calibration and depth radii and the sky annulus in FWHM units. To replace the default science radii, set unused radius lists to `[]`. An explicit inner sky radius must be outside every measured aperture, including the growth curve through 5 FWHM. |
 | `[calibration]` | Sky match tolerance, detection shape and minimum width, PSF and aperture isolation, optional catalog magnitude and error cuts, and clipping threshold. |

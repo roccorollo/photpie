@@ -58,6 +58,7 @@ SCIENCE = {
         'fit_half_width_fwhm': (0.9, 'positive', 'Fit half-width multiplier for seeing above the fit-width transition.'),
         'fit_half_width_px': (3, 'positive', 'Fit half-width in pixels at or below fit_transition_px. Rounded up.'),
         'fit_transition_px': (3.0, 'positive', 'FWHM in pixels where the fit width switches to seeing units.'),
+        'normalization_fwhm': (2.0, 'positive', 'Radius enclosing unit PSF flux in FWHM. Must fit inside the stamp.'),
         'flux_aperture_fwhm': (2.0, 'positive', 'Starting-flux circular aperture radius.'),
         'max_iters': (5, 'integer', 'Maximum ePSF construction iterations.'),
         'oversampling': ('auto', 'sampling', 'Pixels in the ePSF per image pixel, or "auto" (1 or 2).'),

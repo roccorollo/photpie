@@ -353,18 +353,26 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
     # Construct a second PSF on neighbor-cleaned data, with an explicit initial-model fallback.
     model, stars, psf_flux = psf.build(data, frame.mask, seeds, fwhm, settings.psf.initial_max_stars,
                                       datamin=datamin, datamax=datamax, options=settings.psf)
-    first_model = model
+    # Keep the training scale for neighbor fits so normalization cannot change their selection.
+    norm_radius = settings.psf.normalization_fwhm * fwhm
+    first_model, scale = psf.normalize(model, norm_radius)
+    report(f'PSF unit-flux radius: {quantity(norm_radius)} px ({quantity(settings.psf.normalization_fwhm)} x FWHM).')
     initial_psf_stars = len(stars)
     psf.report_training(report, 'initial', data, frame.mask, model, stars, fwhm)
     psf_status = 'refined'
-    residual = training = data
     try:
-        model, stars, psf_flux, residual, training = psf.refine(
+        refined, refined_stars, refined_flux, residual, training = psf.refine(
             data, frame.mask, error, model, stars, detection_xy, fwhm, deblend=args.deblend, report=report,
             datamin=datamin, datamax=datamax, settings=settings, elongation=shape)
+        model, scale = psf.normalize(refined, norm_radius)
+        stars, psf_flux = refined_stars, refined_flux
     except PhotometryError as problem:
+        model = first_model
+        residual = training = data
         psf_status = 'initial'
         warnings.warn(f'PSF refinement unavailable: {problem}. Using the initial PSF.', stacklevel=2)
+    # Convert the adopted training fluxes to the same units as the normalized model.
+    psf_flux = psf_flux * scale
     psf.report_training(report, f'adopted ({psf_status})', training, frame.mask, model, stars, fwhm)
 
     return ImageAnalysis(data, valid, sky, noise, variance, error, noise_basis, fwhm, scatter, seeing_positions,

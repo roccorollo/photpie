@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
+from photutils.aperture import CircularAperture
 from photutils.psf import ImagePSF
 
 from photpie_lib import PhotometryError, aperture_correction, calibration, config, diagnostic, fits_io, fwhm, psf, sources, upper_limits
@@ -203,6 +204,32 @@ class StageTests(unittest.TestCase):
                 self.assertTrue(np.isfinite(original[column]).all())
                 np.testing.assert_allclose(shifted[column] - original[column], .5)
             np.testing.assert_array_equal(shifted['n_blank_apertures'], 35)
+
+    # Verify a finite circular normalization independent of training stamp size and sampling.
+    def test_psf_normalization(self):
+        # Give the training stars extended wings and different subpixel phases.
+        y, x = np.indices((100, 100))
+        xy = np.array([(i + j / 100, j + i / 100) for i in (20, 50, 80) for j in (20, 50, 80)])
+        data = sum(1000 * (1 + ((x - u)**2 + (y - v)**2) / 16)**-3 for u, v in xy)
+        mask = np.zeros_like(data, dtype=bool)
+
+        # Integrate the saved grid using fractional pixel overlap and the detector pixel area.
+        for sampling in (1, 2):
+            with self.subTest(sampling=sampling), tempfile.TemporaryDirectory() as folder:
+                options = config.settings({'psf': {'oversampling': sampling, 'normalization_fwhm': 1.25}}).psf
+                model, _, _ = psf.build(data, mask, xy, 4., 9, options=options)
+                model, _ = psf.normalize(model, 4. * options.normalization_fwhm)
+                path = Path(folder) / 'psf.fits'
+                psf.write_model(path, model, 4.)
+                saved, _ = psf.read_model(path)
+                self.assertEqual(saved.meta['normalization_radius_px'], 5.)
+                weights = CircularAperture(saved.origin, 5 * sampling).to_mask(method='exact')
+                self.assertAlmostEqual(weights.multiply(saved.data).sum() / sampling**2, 1., places=12)
+                self.assertGreater(saved.data.sum() / sampling**2, 1.)
+
+                # An oversized aperture must never be silently truncated.
+                with self.assertRaisesRegex(PhotometryError, 'exceeds the stamp'):
+                    psf.normalize(saved, 12.)
 
     # Check custom PSF sampling and origin when serializing a Photutils model.
     def test_psf_roundtrip(self):
