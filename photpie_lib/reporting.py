@@ -19,6 +19,11 @@ def quantity(value, error=None):
     return format(round(value, places), '.0f')
 
 
+# Pair a measurement with its uncertainty, rounding both to the same decimal place.
+def measurement(value, error, separator='+/-'):
+    return f'{quantity(value, error)} {separator} {quantity(error, error)}'
+
+
 # Build a display table whose paired columns can use a different rounding place per row.
 def display_table(table, columns=None, errors=None):
     display = table.copy() if columns is None else table[columns]
@@ -46,4 +51,5 @@ SUMMARY_ERRORS = {'fwhm_px': 'fwhm_scatter_px', 'fwhm_scatter_px': 'fwhm_scatter
 # Pair the displayed flux and the magnitude variants with their measurement errors.
 TARGET_ERRORS = {'flux': 'flux_err', 'flux_err': 'flux_err', 'mag_input': 'mag_err', 'mag_err': 'mag_err',
                  'mag_apcor': 'mag_err', 'mag_calibrated': 'mag_err',
+                 'mag_calibrated_aperture': 'mag_err',
                  'aperture_correction': 'apcor_scatter', 'apcor_scatter': 'apcor_scatter'}

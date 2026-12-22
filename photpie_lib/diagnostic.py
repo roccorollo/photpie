@@ -14,7 +14,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from . import calibration, selection, upper_limits
-from .reporting import quantity
+from .reporting import measurement, quantity
 
 
 # Use the same name when publishing and opening the combined figure.
@@ -111,7 +111,7 @@ def _magnitude_label(pair):
         return 'unavailable'
     if error is None or not np.isfinite(error):
         return f'{quantity(value)} mag'
-    return f'{quantity(value, error)} ± {quantity(error, error)} mag'
+    return f'{measurement(value, error, "±")} mag'
 
 
 # Report local blank-aperture limits on the starting and fitted aperture zeropoint scales.
@@ -147,9 +147,8 @@ def _summary(axis, name, frame, reference, fwhm, scatter, seeing_count, standard
     # Report measured seeing scatter on both scales when available.
     fwhm_text = f'{quantity(fwhm)} px · {quantity(fwhm * frame.scale)}″'
     if np.isfinite(scatter):
-        scatter_sky = scatter * frame.scale
-        fwhm_text = (f'{quantity(fwhm, scatter)} ± {quantity(scatter, scatter)} px · '
-                     f'{quantity(fwhm * frame.scale, scatter_sky)} ± {quantity(scatter_sky, scatter_sky)}″')
+        fwhm_text = (f'{measurement(fwhm, scatter, "±")} px · '
+                     f'{measurement(fwhm * frame.scale, scatter * frame.scale, "±")}″')
     seeing_label = f'{seeing_count} stars' if seeing_count else 'supplied'
     lines.append(f'FWHM  {fwhm_text} · {seeing_label}')
 
@@ -167,6 +166,8 @@ def _summary(axis, name, frame, reference, fwhm, scatter, seeing_count, standard
         for radius, aperture_mag in enumerate(aperture_mags, start=1):
             lines.append(f'  {radius} × FWHM aperture   {_magnitude_label(aperture_mag)}')
         lines.append(f'  PSF                        {_magnitude_label(psf_mag)}')
+    # These are the mag_calibrated_aperture values, unlike the corrected mag_calibrated column.
+    lines.append('Apertures: light within the radius, uncorrected')
     lines.extend(('', *_local_limit_lines(limits, standards.meta['aperture_fitted_zp'])))
     axis.text(0, .97, '\n'.join(lines), transform=axis.transAxes, va='top', fontsize=10, linespacing=1.22)
 

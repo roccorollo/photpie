@@ -10,7 +10,7 @@ import numpy as np
 
 from .reporting import quantity
 from . import PhotometryError, __version__
-from .cli import DEFAULT_FWHM_ARCSEC, check_outputs, image_stem
+from .cli import DEFAULT_FWHM_ARCSEC, check_outputs, hdu_option, image_stem, positive
 from .fits_io import celestial_wcs, pixel_geometry, read_quality_image, write_map
 from .sources import detect
 from .stat_cli import analyze_image
@@ -21,9 +21,9 @@ def main(argv=None):
     # Validate selection settings and require distinct destinations for each product.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-i', '--image', type=Path, required=True, help='input FITS image')
-    parser.add_argument('--hdu', help='science HDU index or extension name')
-    parser.add_argument('-f', '--fwhm', type=float, help='seeing FWHM in pixels')
-    parser.add_argument('-t', '--threshold', type=float, default=1.5, help='threshold in filtered sky RMS units')
+    hdu_option(parser)
+    parser.add_argument('-f', '--fwhm', type=positive, help='seeing FWHM in pixels')
+    parser.add_argument('-t', '--threshold', type=positive, default=1.5, help='threshold in filtered sky RMS units')
     parser.add_argument('--min-area', type=int, help='minimum number of connected pixels per detection')
     parser.add_argument('--no-deblend', action='store_false', dest='deblend', help='disable watershed deblending')
     parser.add_argument('-o', '--output', type=Path, help='catalog path (default: IMAGE_sources.ecsv)')
@@ -31,10 +31,6 @@ def main(argv=None):
     parser.add_argument('--background-output', type=Path, help='save the background model as a FITS image')
     parser.add_argument('-v', '--version', action='version', version=f'dodetect {__version__}')
     args = parser.parse_args(argv)
-    if not np.isfinite(args.threshold) or args.threshold <= 0:
-        parser.error('--threshold must be finite and positive')
-    if args.fwhm is not None and not (np.isfinite(args.fwhm) and args.fwhm > 0):
-        parser.error('--fwhm must be finite and positive')
     if args.min_area is not None and args.min_area < 1:
         parser.error('--min-area must be a positive integer')
     output = args.output or Path(f'{image_stem(args.image)}_sources.ecsv')

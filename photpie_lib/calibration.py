@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from astropy.stats import mad_std, sigma_clip
 
-from .reporting import quantity
+from .reporting import measurement, quantity
 
 
 # Require enough standards for the fit and its residual diagnostics.
@@ -126,7 +126,7 @@ def report_comparison(table, report):
         report('Aperture zeropoint unavailable.')
         return
     error = table.meta['aperture_fitted_zp_err']
-    report(f'Aperture zeropoint: {quantity(zp, error)} +/- {quantity(error, error)} '
+    report(f'Aperture zeropoint: {measurement(zp, error)} '
            f'using {int(table["aperture_used"].sum())} standards.')
     # Retain the raw fit in the table for calibration and injection, even without a conversion.
     if not np.isfinite(table.meta['aperture_minus_psf_zp']):
@@ -142,7 +142,7 @@ def report_comparison(table, report):
     error = table.meta['aperture_minus_psf_zp_10fwhm_err']
     reference = quantity(table.meta['psf_zp_10fwhm'], table.meta['fitted_zp_err'])
     report(f'At 10 FWHM: PSF ZP {reference}, aperture ZP {quantity(zp, table.meta["aperture_fitted_zp_err"])}.')
-    report(f'Aperture minus PSF zeropoint at 10 FWHM: {quantity(difference, error)} +/- {quantity(error, error)} mag.')
+    report(f'Aperture minus PSF zeropoint at 10 FWHM: {measurement(difference, error)} mag.')
     if abs(difference) > 2 * error:
         report('WARNING: aperture and PSF zeropoints at 10 FWHM differ by more than twice the formal uncertainty (2σ).')
 

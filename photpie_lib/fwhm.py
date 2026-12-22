@@ -24,6 +24,11 @@ MAX_STAR_FWHM = 100.0
 MIN_SHAPE_SOURCES = 12
 
 
+# Limit fitted and moment widths by the image size and the broad stellar ceiling.
+def maximum_width(shape):
+    return min(MAX_STAR_FWHM, min(shape) / 6)
+
+
 # Express explicit or measured elongation limits independently of detection and Gaussian profile fitting.
 @dataclass
 class ElongationSelection:
@@ -31,6 +36,11 @@ class ElongationSelection:
     maximum: float = DEFAULT_ELONGATION
     median: float | None = None
     scatter: float | None = None
+
+    # Identify limits that need the wider profile fit used for elongated stars.
+    @property
+    def extended(self):
+        return self.minimum != 1. or self.maximum != DEFAULT_ELONGATION
 
     # Reject undefined shapes and select axis ratios within the shared lower/upper interval.
     def accepts(self, elongation: np.ndarray) -> np.ndarray:
@@ -54,7 +64,7 @@ class SourceAnalysis:
     # Report and enforce the same image-dependent moment-width interval.
     def moment_width_limits(self):
         return (max(MIN_SOURCE_FWHM, .5 * self.coarse_width),
-                min(MAX_STAR_FWHM, min(self.labels.shape) / 6, 2 * self.coarse_width))
+                min(maximum_width(self.labels.shape), 2 * self.coarse_width))
 
 
 # Keep one set of stellar measurements for both the pipeline and the seeing plot.
@@ -112,8 +122,7 @@ def prepare_source_analysis(image, elongation=DEFAULT_ELONGATION, *, background=
     peaks = np.asarray(catalogue.max_value, float)
     shapes = np.asarray(catalogue.elongation, float)
     # Automatic mode admits all finite axis ratios at this stage, retaining brightness and size requirements.
-    bright = (np.isfinite(widths) & (widths > MIN_SOURCE_FWHM)
-              & (widths <= min(MAX_STAR_FWHM, min(image.shape)/6)))
+    bright = np.isfinite(widths) & (widths > MIN_SOURCE_FWHM) & (widths <= maximum_width(image.shape))
     bright &= selection.accepts(shapes) & (peaks >= options.peak_sigma * noise)
     samples = np.sort(widths[bright])
     if locus:
@@ -155,7 +164,7 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
                          covariance: np.ndarray | None = None,
                          peak_sigma=DEFAULTS.seeing.peak_sigma, with_ratio=False):
     selection = ElongationSelection() if selection is None else selection
-    extended_shape = selection.minimum != 1. or selection.maximum != DEFAULT_ELONGATION
+    extended_shape = selection.extended
     radius = min(max(6, int(np.ceil(2*width))), int(max_radius))
     x, y = np.rint(position).astype(int)
     if radius < max(6, 1.4*width) or min(x-radius, y-radius) < 0 or (
@@ -227,7 +236,7 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
 
     # A broad computational guard bounds fitted sigmas; the measured population sets the narrower sample range.
     sigma = width/GAUSSIAN_FWHM_FACTOR
-    maximum_sigma = min(MAX_STAR_FWHM, min(image.shape)/6)/GAUSSIAN_FWHM_FACTOR
+    maximum_sigma = maximum_width(image.shape)/GAUSSIAN_FWHM_FACTOR
     if extended_shape:
         maximum_sigma *= np.sqrt(2)
     correlation_limit = .999999 if extended_shape else .5
@@ -248,13 +257,14 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
         return None
     # Validate the fitted shape, centroid, contrast and core residuals independently of optimizer convergence.
     peak, dx, dy, sx, sy, rho = fit.x
-    eigenvalues = np.linalg.eigvalsh([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
+    fitted_covariance = np.array([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
+    eigenvalues = np.linalg.eigvalsh(fitted_covariance)
     fitted_width = GAUSSIAN_FWHM_FACTOR*np.sqrt(np.mean(eigenvalues))
     core = np.hypot(px-dx, py-dy) < fitted_width
     ratio = np.sqrt(eigenvalues[1]/eigenvalues[0]) if eigenvalues[0] > 0 else np.inf
     if (not fit.success or not np.isfinite(fit.x).all() or eigenvalues[0] <= 0 or
             np.any(fit.active_mask[3:5] != 0) or
-            not 1.5 <= fitted_width <= min(MAX_STAR_FWHM, min(image.shape)/6) or
+            not 1.5 <= fitted_width <= maximum_width(image.shape) or
             not selection.accepts(ratio) or
             np.hypot(dx, dy) >= .45*width or peak < 5*local_noise or
             not .7 < fitted_width/width < 2 or not core.any() or
@@ -266,8 +276,7 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
         return stellar_profile_fwhm(image, labels, label, position, fitted_width, max_radius,
                                     fallback_noise, grow_cutout=False, selection=selection, peak_sigma=peak_sigma,
                                     with_ratio=with_ratio,
-                                    covariance=np.array([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
-                                    if extended_shape else None)
+                                    covariance=fitted_covariance if extended_shape else None)
     if valid.sum() <= int(fitted_width+1)**2:
         return None
     # Integrate the fitted sky-subtracted Gaussian for the brightness diagnostic.
@@ -285,15 +294,12 @@ def _fit_stellar_profiles(image: np.ndarray, analysis: SourceAnalysis,
     widths = np.asarray(catalogue.fwhm, dtype=float)
     results = []
     for index in np.flatnonzero(selected):
-        options = {}
-        if analysis.elongation.minimum != 1. or analysis.elongation.maximum != DEFAULT_ELONGATION:
-            options = {'selection': analysis.elongation,
-                       'covariance': np.asarray(catalogue.covariance[index], float)}
+        covariance = np.asarray(catalogue.covariance[index], float) if analysis.elongation.extended else None
         neighbour = analysis.neighbours[index]
         fitted = stellar_profile_fwhm(
             image, analysis.labels, int(catalogue.labels[index]), analysis.positions[index],
             widths[index], np.floor(neighbour/2)-1, analysis.noise, peak_sigma=analysis.options.peak_sigma,
-            with_ratio=with_ratio, **options
+            with_ratio=with_ratio, selection=analysis.elongation, covariance=covariance
         )
         if (fitted is not None and neighbour > analysis.options.isolation_widths * fitted[0]
                 and (locus or .5*analysis.coarse_width <= fitted[0] <= 2*analysis.coarse_width)):

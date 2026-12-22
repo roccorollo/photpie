@@ -11,7 +11,7 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
-from photpie_lib import calibration as zeropoint_fit, catalog, config
+from photpie_lib import calibration as zeropoint_fit, catalog, config, fits_io
 
 
 # Generate stars of known flux, plus an optional contaminant and removal-list source.
@@ -206,6 +206,21 @@ class PhotometryTests(unittest.TestCase):
                 ({'centering': {'target': 'invalid'}}, 'Invalid value')):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, error):
                 config.settings(data)
+
+    # Protect negative coordinates in every accepted notation without touching option flags.
+    def test_negative_coordinates(self):
+        from photpie_lib.cli import coordinate_arguments
+
+        for value in ('-1e-05', '-2.5E-5', '-.5e-5', '-5:00:00', '-5d00m00s', '-5 00 00'):
+            self.assertEqual(coordinate_arguments([value]), [' ' + value])
+        unchanged = ['-12.5', '-5', '-e', '-gc', '--exptime', '10']
+        self.assertEqual(coordinate_arguments(unchanged), unchanged)
+        coordinate = fits_io.sky_pair('1e-05', ' -1e-05')
+        self.assertAlmostEqual(coordinate.ra.deg, 1e-5, places=12)
+        self.assertAlmostEqual(coordinate.dec.deg, -1e-5, places=12)
+        self.assertAlmostEqual(fits_io.sky_pair('10deg', '-5deg').dec.deg, -5.)
+        with self.assertRaises(ValueError):
+            fits_io.sky_pair('1e400', '10')
 
     # Check that the inferred radius follows the scatter and preserves explicit and sparse-field modes.
     def test_adaptive_match_radius(self):

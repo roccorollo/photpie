@@ -11,7 +11,8 @@ from astropy.table import Table
 
 from .reporting import display_table, quantity
 from . import __version__, aperture
-from .cli import DEFAULT_FWHM_ARCSEC, coordinate_arguments, exposure_option
+from .cli import (DEFAULT_FWHM_ARCSEC, coordinate_arguments, exposure_option, finite, flux_units_option,
+                  hdu_option, positive)
 from .fits_io import read_image, sky_pair
 
 # Define the default aperture and sky-annulus geometry.
@@ -105,25 +106,20 @@ def main(argv=None):
     parser.add_argument('-c', '--coordinates', required=True, nargs=2, metavar=('RA_OR_X', 'DEC_OR_Y'))
     parser.add_argument('-p', '--position', choices=('wcs', 'xy'), default='wcs',
                         help='coordinate mode (default: wcs; xy uses 1-based FITS pixels)')
-    parser.add_argument('-f', '--fwhm', type=float, help='FWHM in pixels')
+    parser.add_argument('-f', '--fwhm', type=positive, help='FWHM in pixels')
     parser.add_argument('-r', '--radii', nargs='+', metavar='RADIUS', help='aperture radii in pixels or e.g. 2f')
     parser.add_argument('-a', '--annulwide', metavar='WIDTH', help='sky annulus width in pixels or e.g. 2f')
     parser.add_argument('--annulmin', metavar='RADIUS', help='inner sky radius in pixels or FWHM units')
     parser.add_argument('--annulmax', metavar='RADIUS', help='outer sky radius in pixels or FWHM units')
-    parser.add_argument('-z', '--zeropoint', type=float, help='image zeropoint for counts per second')
+    parser.add_argument('-z', '--zeropoint', type=finite, help='image zeropoint for counts per second')
     exposure_option(parser)
-    parser.add_argument('--hdu', help='science HDU index or extension name')
-    parser.add_argument('--flux-units', choices=('auto', 'counts', 'rate'), default='auto',
-                        help='override detection of count-rate units from BUNIT')
+    hdu_option(parser)
+    flux_units_option(parser)
     parser.add_argument('-v', '--version', action='version', version=f'domag {__version__}')
     arguments = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(coordinate_arguments(arguments))
     if args.annulwide is not None and args.annulmax is not None:
         parser.error('specify --annulwide or --annulmax')
-    if args.fwhm is not None and not (np.isfinite(args.fwhm) and args.fwhm > 0):
-        parser.error('--fwhm must be finite and positive')
-    if args.zeropoint is not None and not np.isfinite(args.zeropoint):
-        parser.error('--zeropoint must be finite')
 
     try:
         # Read FITS pixels and ancillary planes before measuring the selected apertures.

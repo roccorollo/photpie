@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 4.3.1
+
+- Ignore zero, negative or nonnumeric FITS `SATURATE` cards with a warning
+  instead of masking valid pixels or failing. Use `--saturation` for a
+  genuinely negative threshold.
+- Show `mag_calibrated_aperture` in the terminal and state in the diagnostic
+  figure that its aperture magnitudes are uncorrected.
+- Accept coordinates in exponent notation, such as `-1e-05`.
+- Share option parsing across `dostat`, `dodetect`, `domag` and `getfwhm`.
+  Some help and error messages change.
+
 ## 4.3.0
 
 - Learn the stellar locus in FWHM, magnitude and elongation with

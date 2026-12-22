@@ -81,7 +81,7 @@ def _preselect(analysis, sn, mask):
     ratios = np.asarray(analysis.catalogue.elongation, float)
     xy = analysis.positions
     edge = np.min(np.minimum(xy, np.array(mask.shape[::-1])-1-xy), axis=1)
-    good = (w > fwhm.MIN_SOURCE_FWHM) & (w <= min(fwhm.MAX_STAR_FWHM, min(mask.shape)/6))
+    good = (w > fwhm.MIN_SOURCE_FWHM) & (w <= fwhm.maximum_width(mask.shape))
     good &= np.isfinite(ratios) & (ratios >= 1) & np.isfinite(sn) & (sn > MIN_SN)
     good &= (analysis.neighbours > analysis.options.isolation_widths*w) & (edge > 2*w)
     # Reject masked cores even when the segmentation omitted the saturated pixels.

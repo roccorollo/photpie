@@ -6,6 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import warnings
 
 import numpy as np
 from astropy.io import fits
@@ -80,6 +81,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual(lines[7:9], ['Calibrated Photometry:', 'Target  RA  DEC'])
         self.assertIn('1 × FWHM aperture   22.300 ± 0.040 mag', lines[9])
         self.assertIn('2 × FWHM aperture   22.100 ± 0.020 mag', lines[10])
+        self.assertEqual(lines[12], 'Apertures: light within the radius, uncorrected')
         self.assertEqual(lines[-3:], ['Local upper limits · aperture-corrected',
                                       '  3σ  Input ZP 19 mag · Calibrated 24.2 mag',
                                       '  5σ  Input ZP 18.5 mag · Calibrated 23.7 mag'])
@@ -311,6 +313,33 @@ class StageTests(unittest.TestCase):
                 psf.refine(image, mask, error, None, stars, stars, 3., elongation=selection)
                 np.testing.assert_array_equal(build.call_args.args[2],
                                               np.vstack((stars, sources.positions(extra)[expected])))
+
+    # Ignore placeholder saturation cards without masking the image, and keep valid ones.
+    def test_unusable_saturation_card(self):
+        pixels = np.full((8, 8), 100., dtype=np.float32)
+        pixels[2, 3] = 900.
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / 'image.fits'
+            for card, masked in ((0, 0), (-1., 0), ('', 0), (500., 1)):
+                with self.subTest(card=card), warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    fits.writeto(path, pixels, fits.Header({'SATURATE': card}), overwrite=True)
+                    frame = fits_io.read_image(path, require_wcs=False, require_exposure=False)
+                    self.assertEqual(int(frame.mask.sum()), masked)
+                    self.assertEqual(frame.saturation, 500. if masked else None)
+                    self.assertEqual(sum('SATURATE' in str(item.message) for item in caught), 1 - masked)
+
+            # Never replace a science card with the primary threshold, even when it has no value.
+            for card, warned in ((None, 0), (0, 1)):
+                with self.subTest(extension=card), warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    primary = fits.PrimaryHDU(header=fits.Header({'SATURATE': 500.}))
+                    science = fits.ImageHDU(pixels, fits.Header({'SATURATE': card}), name='SCI')
+                    fits.HDUList([primary, science]).writeto(path, overwrite=True)
+                    frame = fits_io.read_image(path, require_wcs=False, require_exposure=False)
+                    self.assertFalse(frame.mask.any())
+                    self.assertIsNone(frame.saturation)
+                    self.assertEqual(sum('SATURATE' in str(item.message) for item in caught), warned)
 
     # Preserve the different masking rules for image statistics and photometry.
     def test_quality_and_variance_planes(self):

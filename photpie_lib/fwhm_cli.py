@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 
 from .reporting import quantity
 from . import PhotometryError, __version__
-from .cli import image_stem
+from .cli import image_stem, nonnegative, positive
 from .fits_io import read_image
 from .fwhm import MIN_SOURCE_FWHM, SourceAnalysis, StellarProfiles, measure_profiles
 
@@ -107,10 +107,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Measure the stellar FWHM in a FITS image.')
     parser.add_argument('-i', '--image', type=Path, required=True, help='FITS image to read')
     parser.add_argument('--hdu', metavar='INDEX_OR_NAME', help='2-D image HDU (zero-based index or EXTNAME)')
-    parser.add_argument('-ps', '--pixel-scale', type=float, metavar='ARCSEC_PER_PIXEL', help='override the FITS scale')
+    parser.add_argument('-ps', '--pixel-scale', type=positive, metavar='ARCSEC_PER_PIXEL', help='override the FITS scale')
     parser.add_argument('-c', '--catalog', type=Path, metavar='CATALOG', help='SExtractor ASCII_HEAD catalog of the same image')
     parser.add_argument('-cs', '--class-star-min', type=float, metavar='MIN', help='minimum catalog CLASS_STAR')
-    parser.add_argument('--mag-error-max', type=float, metavar='MAX', help='maximum catalog magnitude error')
+    parser.add_argument('--mag-error-max', type=nonnegative, metavar='MAX', help='maximum catalog magnitude error')
     parser.add_argument('--mag-error-column', default='MAGERR_AUTO',
                         help='catalog magnitude error column (default: MAGERR_AUTO)')
     parser.add_argument('-p', '--plot', action='store_true', help='save the FWHM diagnostic PNG')
@@ -119,12 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     # Check settings before reading any science data.
-    if args.pixel_scale is not None and not (np.isfinite(args.pixel_scale) and args.pixel_scale > 0):
-        parser.error('--pixel-scale must be finite and positive')
     if args.class_star_min is not None and not 0 <= args.class_star_min <= 1:
         parser.error('--class-star-min must be between 0 and 1')
-    if args.mag_error_max is not None and not (np.isfinite(args.mag_error_max) and args.mag_error_max >= 0):
-        parser.error('--mag-error-max must be finite and nonnegative')
     if args.catalog is None and (args.class_star_min is not None or args.mag_error_max is not None):
         parser.error('catalog quality cuts require --catalog')
 

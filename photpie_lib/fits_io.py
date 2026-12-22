@@ -194,7 +194,12 @@ def read_image(path, hdu=None, *, pixel_scale=None, flux_units='auto', saturatio
         if quality is not None:
             mask |= quality != 0
         if saturation is None:
-            saturation = header.get('SATURATE', primary.get('SATURATE'))
+            # Zero and negative placeholders would mask valid pixels. Keep the science card's precedence.
+            card = header.get('SATURATE', primary.get('SATURATE'))
+            saturation = positive_header(({'SATURATE': card},), 'SATURATE')
+            if card is not None and saturation is None:
+                warnings.warn(f'Ignoring unusable FITS SATURATE value {card!r}. '
+                              'Use --saturation to mask saturated pixels.', stacklevel=2)
         if saturation is not None:
             saturation = float(saturation)
             if not np.isfinite(saturation):
@@ -211,8 +216,18 @@ def read_image(path, hdu=None, *, pixel_scale=None, flux_units='auto', saturatio
                      exposure, scale_source, index, name, gain, ron, instrument, telescope)
 
 
+# Convert exponent notation, which Astropy angle strings do not accept.
+def _decimal(value):
+    try:
+        number = float(value) if 'e' in str(value).lower() else np.nan
+    except ValueError:
+        return value
+    return number if np.isfinite(number) else value
+
+
 # Parse decimal degrees or colon-separated RA hours and Dec degrees.
 def sky_pair(ra, dec):
+    ra, dec = _decimal(ra), _decimal(dec)
     ra_text = str(ra).strip().lower()
     is_hour = ':' in ra_text or 'h' in ra_text or len(ra_text.split()) > 1
     return SkyCoord(ra, dec, unit=(u.hourangle if is_hour else u.deg, u.deg), frame='icrs')

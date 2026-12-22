@@ -161,7 +161,8 @@ def main(argv=None):
                             'aperture_standards_used', 'residual_rms_mag', 'reduced_chi2'],
                   SUMMARY_ERRORS).pprint(max_width=-1)
     target_display = display_table(target, ['method', 'radius_px', 'area_px2', 'sky', 'aperture_sum', 'flux',
-                                            'mag_input', 'mag_err', 'mag_apcor', 'mag_calibrated'], TARGET_ERRORS)
+                                            'mag_input', 'mag_err', 'mag_apcor', 'mag_calibrated',
+                                            'mag_calibrated_aperture'], TARGET_ERRORS)
     flux_label = 'flux_rate' if target.meta['flux_units'] == 'rate' else 'flux_counts'
     target_display.rename_column('flux', flux_label)
     print()

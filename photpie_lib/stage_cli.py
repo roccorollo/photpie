@@ -14,7 +14,7 @@ from astropy.table import Table
 from . import PhotometryError, __version__
 from . import calibration, fits_io, psf, upper_limits
 from .cli import check_outputs, finite, image_options, positive, seeing_options
-from .reporting import display_table, quantity
+from .reporting import display_table, measurement, quantity
 
 
 # Read the starting zeropoint and exposure divisor from an older run, if present.
@@ -146,7 +146,7 @@ def _calibrate(parser, argv):
     if args.plot is not None:
         with args.plot.open('xb') as stream:
             calibration.plot(table, zeropoint, fitted, stream)
-    result = 'unavailable' if fitted is None else f'{quantity(fitted, error)} +/- {quantity(error, error)}'
+    result = 'unavailable' if fitted is None else measurement(fitted, error)
     print(f'Zeropoint: starting {quantity(zeropoint)}; fitted {result}; {int(table["used"].sum())} standards used.')
     if fitted is not None:
         print(f'Calibration residual RMS: {quantity(table.meta["residual_rms_mag"])} mag; '

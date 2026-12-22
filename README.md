@@ -1,6 +1,6 @@
 # photpie
 
-**Version 4.3.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.3.1** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -49,7 +49,8 @@ photpie -i image.fits -z "$ZP" -s standards.txt \
   Per-second images use their input fluxes directly. `--flux-units`
   overrides the interpretation of `BUNIT`.
 - The variance image takes precedence when available. Coverage masks and
-  `SATURATE` or `--saturation` exclude unusable pixels. Without a variance
+  `SATURATE` or `--saturation` exclude unusable pixels. A zero, negative or
+  nonnumeric `SATURATE` is ignored with a warning. Without a variance
   image, `--gain` and `--ron` override count-image detector metadata.
   Readout noise defaults to 1 electron when the header has no value. With
   effective gain `g`, readout RMS `r`, measured sky RMS `s`, and sky-subtracted
@@ -107,7 +108,9 @@ starting and fitted aperture zeropoints, with the aperture correction when avail
   aperture measurements to the stellar 10-FWHM reference. `mag_calibrated`
   uses the fitted zeropoint for the measurement's method.
   `mag_calibrated_aperture` reports the calibrated light within the stated
-  aperture and is useful for extended targets. ECSV data retain numerical
+  aperture and is useful for extended targets. The diagnostic figure lists
+  this finite-aperture value, normally fainter than `mag_calibrated`, which
+  adds `aperture_correction` to it. ECSV data retain numerical
   precision. The terminal pairs measured values with uncertainties rounded
   to two significant digits.
 - Standards must match a detection within the estimated sky radius and pass

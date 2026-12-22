@@ -12,6 +12,7 @@ from astropy.stats import sigma_clip
 
 from .reporting import quantity
 from . import __version__
+from .cli import hdu_option
 from .fits_io import read_quality_image, write_map
 from .sources import estimate_background
 
@@ -96,7 +97,7 @@ def _report_distribution(values, mean, median, *, prefix='', moments=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-i', '--image', type=Path, required=True, help='input FITS image')
-    parser.add_argument('--hdu', help='science HDU index or extension name')
+    hdu_option(parser)
     parser.add_argument('-o', '--output', type=Path, help='save the background map as a new FITS image')
     parser.add_argument('--moments', action='store_true', help='report skewness and excess kurtosis')
     parser.add_argument('--nclip', type=int, default=0, metavar='CYCLES',

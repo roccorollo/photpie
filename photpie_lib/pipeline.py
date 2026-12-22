@@ -14,7 +14,7 @@ from photutils.psf import ImagePSF
 
 from . import PhotometryError, __version__
 from .config import DEFAULTS, DEFAULT_RON, datamax_percentage
-from .reporting import SUMMARY_ERRORS, display_table, quantity
+from .reporting import SUMMARY_ERRORS, display_table, measurement, quantity
 from . import aperture, aperture_correction, calibration, catalog, fits_io, fwhm as seeing, psf, selection, sources, upper_limits
 
 
@@ -388,10 +388,9 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
         measured = candidates[candidates['selected']]
         seeing_positions = sources.positions(measured)
         fwhm, scatter = float(np.median(measured['width'])), float(np.std(measured['width']))
-        width = f'{quantity(fwhm, scatter)} +/- {quantity(scatter, scatter)} px'
+        width = f'{measurement(fwhm, scatter)} px'
         if frame.scale_source != 'assumed':
-            angular_error = scatter * frame.scale
-            width += f'; {quantity(fwhm * frame.scale, angular_error)} +/- {quantity(angular_error, angular_error)} arcsec'
+            width += f'; {measurement(fwhm * frame.scale, scatter * frame.scale)} arcsec'
         report(f'FWHM: {width} (median and stellar scatter).')
     else:
         fwhm, scatter, seeing_positions = args.fwhm, np.nan, np.empty((0, 2))
@@ -535,8 +534,8 @@ def run(args, *, report=print):
     if zp is None:
         report(f'Zeropoint: starting {quantity(args.zeropoint)}; fitted zeropoint unavailable.')
     else:
-        report(f'Zeropoint: starting {quantity(args.zeropoint)}; fitted {quantity(zp, zp_error)} '
-               f'+/- {quantity(zp_error, zp_error)} (offset {quantity(zp - args.zeropoint, zp_error)} mag).')
+        report(f'Zeropoint: starting {quantity(args.zeropoint)}; fitted {measurement(zp, zp_error)} '
+               f'(offset {quantity(zp - args.zeropoint, zp_error)} mag).')
         report(f'Calibration residual RMS: {quantity(standards.meta["residual_rms_mag"])} mag; '
                f'reduced chi-squared: {quantity(standards.meta["reduced_chi2"])}.')
 
@@ -594,30 +593,28 @@ def run(args, *, report=print):
         depth_mag, depth_error, args.zeropoint, frame.divisor, depth_correction)
 
     # Record the adopted noise and calibration conventions with each run.
-    summary = Table(rows=[(fwhm, analysis.scatter, frame.scale, frame.divisor, analysis.noise, analysis.psf_status, len(stars),
-                           args.zeropoint, np.nan if zp is None else zp,
-                           np.nan if zp_error is None else zp_error, int(standards['used'].sum()))],
-                    names=('fwhm_px', 'fwhm_scatter_px', 'arcsec_per_px', 'flux_divisor', 'sky_rms',
-                           'psf_pass', 'psf_stars', 'starting_zp', 'fitted_zp', 'fitted_zp_err', 'standards_used'))
-    summary['seeing_stars'] = [analysis.seeing_stars]
-    summary['initial_psf_stars'] = [analysis.initial_psf_stars]
-    summary['detections'] = [len(detections)]
-    summary['residual_rms_mag'] = [standards.meta['residual_rms_mag']]
-    summary['reduced_chi2'] = [standards.meta['reduced_chi2']]
+    meta = standards.meta
+    values = {
+        'fwhm_px': fwhm, 'fwhm_scatter_px': analysis.scatter, 'arcsec_per_px': frame.scale,
+        'flux_divisor': frame.divisor, 'sky_rms': analysis.noise, 'psf_pass': analysis.psf_status,
+        'psf_stars': len(stars), 'starting_zp': args.zeropoint, 'fitted_zp': zp, 'fitted_zp_err': zp_error,
+        'standards_used': int(standards['used'].sum()), 'seeing_stars': analysis.seeing_stars,
+        'initial_psf_stars': analysis.initial_psf_stars, 'detections': len(detections),
+        'residual_rms_mag': meta['residual_rms_mag'], 'reduced_chi2': meta['reduced_chi2']}
     # Include the independent aperture zeropoint and the paired-star consistency check.
-    for name in ('aperture_fitted_zp', 'aperture_fitted_zp_err', 'aperture_minus_psf_zp', 'aperture_minus_psf_zp_err',
-                 'psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm_err',
-                 'aperture_residual_rms_mag', 'aperture_reduced_chi2', 'paired_scatter_mag', 'paired_stars'):
-        value = standards.meta[name]
-        summary[name] = [np.nan if value is None else value]
-    summary['aperture_standards_used'] = [int(standards['aperture_used'].sum())]
-    summary['aperture_reference_px'] = [standards.meta['aperture_reference_px']]
-    summary['growth_outer_radius_px'] = [corrections.meta['growth_outer_radius_px']]
-    summary['growth_flux_multiplier'] = [corrections.meta['growth_flux_multiplier']]
-    for name in ('growth_correction_mag', 'psf_wing_correction_mag', 'delta_c_mag', 'wing_stars',
-                 'wing_beta', 'wing_status'):
-        if name in standards.meta:
-            summary[name] = [standards.meta[name]]
+    values.update((name, meta[name]) for name in (
+        'aperture_fitted_zp', 'aperture_fitted_zp_err', 'aperture_minus_psf_zp', 'aperture_minus_psf_zp_err',
+        'psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm_err',
+        'aperture_residual_rms_mag', 'aperture_reduced_chi2', 'paired_scatter_mag', 'paired_stars'))
+    values.update(aperture_standards_used=int(standards['aperture_used'].sum()),
+                  aperture_reference_px=meta['aperture_reference_px'],
+                  growth_outer_radius_px=corrections.meta['growth_outer_radius_px'],
+                  growth_flux_multiplier=corrections.meta['growth_flux_multiplier'])
+    values.update((name, meta[name]) for name in (
+        'growth_correction_mag', 'psf_wing_correction_mag', 'delta_c_mag', 'wing_stars', 'wing_beta',
+        'wing_status') if name in meta)
+    # An unavailable zeropoint is None in the calibration and NaN in the numerical table.
+    summary = Table({name: [np.nan if value is None else value] for name, value in values.items()})
     summary.meta.update({'version': __version__, 'uncertainty': analysis.noise_basis,
                          'exptime_seconds': frame.exposure,
                          'gain': frame.gain if args.gain is None else args.gain,

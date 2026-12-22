@@ -38,8 +38,9 @@ def finite(value):
 
 # Let argparse distinguish signed sexagesimal coordinates from option flags.
 def coordinate_arguments(arguments):
-    return [' ' + value if re.fullmatch(r'-[0-9][0-9:.dms ]*', value, re.I)
-            and any(character in value.lower() for character in ':dms ') else value for value in arguments]
+    # Python writes small TOML declinations as -1e-05, which argparse also takes for a flag.
+    pattern = r'-[0-9][0-9:.dms ]*[:dms ][0-9:.dms ]*|-([0-9]+\.?[0-9]*|\.[0-9]+)e[+-]?[0-9]+'
+    return [' ' + value if re.fullmatch(pattern, value, re.I) else value for value in arguments]
 
 
 # Require a nonnegative finite detector read-noise standard deviation.
