@@ -15,7 +15,7 @@ from photutils.psf import ImagePSF
 from . import PhotometryError, __version__
 from .config import DEFAULTS, DEFAULT_RON, datamax_percentage
 from .reporting import SUMMARY_ERRORS, display_table, quantity
-from . import aperture, aperture_correction, calibration, catalog, fits_io, fwhm as seeing, psf, sources, upper_limits
+from . import aperture, aperture_correction, calibration, catalog, fits_io, fwhm as seeing, psf, selection, sources, upper_limits
 
 
 # Resolve the read-noise override, header measurement, and fallback in that order.
@@ -43,31 +43,97 @@ def _variance(frame, data, noise, effective_gain, ron):
     return sky_variance + np.maximum(data, 0) / effective_gain, basis
 
 
-# Rank isolated detections as PSF seeds when a fixed FWHM was supplied.
-def _seed_positions(detections, fwhm, elongation, isolation):
-    xy = sources.positions(detections)
-    if len(xy) < 3:
-        raise PhotometryError('Fewer than three sources were detected')
-    distance = sources.nearest_neighbor_distance(xy)
-    good = ((distance > isolation * fwhm) & (detections['flux'] > 0) & (detections['width'] > 1)
-            & (detections['width'] < 1.7 * fwhm))
-    shapes = np.asarray(detections['elongation'])
-    selection = (seeing.automatic_elongation(shapes[good]) if elongation == 'auto'
-                 else seeing.ElongationSelection(maximum=elongation))
-    return xy[good & selection.accepts(shapes)], selection
+# Apply the same radial guard to centroid and PSF positions, always relative to the input.
+def _centered_fit(data, mask, error, model, xy, detections, fwhm, name, settings, report):
+    options = settings.centering
+    limit = options.max_distance_fwhm * fwhm
+    positions = np.array(xy, dtype=float)
+    free = np.zeros(len(xy), dtype=bool)
+    records = []
+
+    # Store rejected coordinates separately so an input-position fit remains auditable.
+    def reject(i, candidate, reason='distance_limit'):
+        records[i].update(center_status=reason, rejected_xy=candidate.tolist())
+        positions[i] = xy[i]
+        free[i] = False
+
+    # Start each listed source independently, including any without a usable centroid.
+    for i, seed in enumerate(xy):
+        center, steps, status = psf.target_center(data, mask, seed, fwhm, options, name)
+        records.append(dict(pixel_origin=0, input_xy=seed.tolist(), centroid_xy=center.tolist(),
+                            center_status=status, center_steps=steps))
+        positions[i] = center
+        free[i] = status == 'psf' or (status == 'converged' and options.refine_psf)
+        if np.linalg.norm(center - seed) > limit:
+            reject(i, center)
+
+    # Reuse the one-pixel input duplicate tolerance. Recheck after each fallback,
+    # since a restored input position can coincide with another moved source.
+    def restore_collisions(points):
+        if len(points) < 2:
+            return False
+        moved = np.any(points != xy, axis=1)
+        close = moved & (sources.nearest_neighbor_distance(points) <= 1.)
+        for i in np.flatnonzero(close):
+            reject(i, points[i], 'collision')
+        return close.any()
+
+    # Each retry fixes at least one additional source. Jointly fit its flux
+    # alongside any neighbors still free to move, without reusing rejected fluxes.
+    while True:
+        if restore_collisions(positions):
+            continue
+        fitted = psf.fit(data, mask, error, model, positions, fwhm, detections,
+                         options=settings.psf, isolation=settings.isolation, fixed_center=~free,
+                         background=getattr(settings.psf, f'background_{name}'))
+        proposed = positions.copy()
+        retry = False
+        for row in fitted[psf.usable(fitted)]:
+            i = int(row['id']) - 1
+            if not free[i]:
+                continue
+            point = np.array([row['x_fit'], row['y_fit']])
+            if np.linalg.norm(point - xy[i]) > limit:
+                reject(i, point)
+                retry = True
+            else:
+                proposed[i] = point
+        if not retry and not restore_collisions(proposed):
+            positions = proposed
+            break
+
+    # Report the final displacement and distinguish a rejected candidate from an accepted BigShift.
+    for i, record in enumerate(records):
+        label = f'list source {i+1}' if name == 'subtract_list' else name
+        delta = positions[i] - xy[i]
+        big = bool(np.any(np.abs(delta) > options.maxshift_px))
+        record.update(psf_free=bool(free[i]), shift_xy=delta.tolist(), big_shift=big)
+        if record['center_status'] == 'collision':
+            report(f'WARNING: {label} coincides with another listed source. Using the fixed input position.')
+        elif 'rejected_xy' in record:
+            distance = np.linalg.norm(record['rejected_xy'] - xy[i]) / fwhm
+            report(f'WARNING: {label} displacement {distance:.3g} FWHM exceeds max_distance_fwhm='
+                   f'{options.max_distance_fwhm:g}. Fitting at the fixed input position.')
+        elif record['center_status'] in ('invalid', 'unconverged'):
+            report(f"WARNING: {label} centroid {record['center_status']} after {record['center_steps']} steps. "
+                   "Using input position.")
+        elif big:
+            report(f"WARNING: BigShift {label} (zero-based px) ({xy[i,0]:.2f}, {xy[i,1]:.2f})"
+                   f" -> ({positions[i,0]:.2f}, {positions[i,1]:.2f}), dx={delta[0]:+.3g}, dy={delta[1]:+.3g}.")
+    return positions, fitted, records
 
 
-# Force a PSF fit at the position and use a successful recentering for aperture photometry.
+# Use the same accepted or forced position for aperture and PSF photometry.
 def _measure_source(data, frame, variance, error, model, xy, detections, fwhm,
-                    radii, annulus, sky_mask, zeropoint, corrections, psf_zp, aperture_zp, name, settings):
-    centering = getattr(settings.centering, name)
-    xy = psf.centers(data, frame.mask, xy, fwhm, centering,
-                     cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
-    fitted = psf.fit(data, frame.mask, error, model, xy, fwhm, detections,
-                     options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
+                    radii, annulus, sky_mask, zeropoint, corrections, psf_zp, aperture_zp, name, settings,
+                    report=print):
+    measured, fitted, records = _centered_fit(data, frame.mask, error, model, xy, detections,
+                                               fwhm, name, settings, report)
     good = fitted[psf.usable(fitted)]
-    measured = xy if not len(good) else np.column_stack((good['x_fit'], good['y_fit']))[:1]
     table = aperture.measure(data, frame.mask, variance, measured, radii, annulus, sky_mask=sky_mask)
+    table.meta.update(records[0])
+
+    # Keep the original fit flags separate from the centering status.
     table.rename_column('source', 'source_index')
     table['method'] = np.full(len(table), 'aperture')
     table['fit_flags'] = np.zeros(len(table), dtype=int)
@@ -129,7 +195,7 @@ def _diagnostic_source(role, coordinates, table, data, frame, variance, fwhm, an
 
 # Match standards to detections once, then measure those selected positions on the original image.
 def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, starting_zp,
-               radius, annulus, sky_mask, correction, report, settings):
+               radius, annulus, sky_mask, correction, report, settings, *, psf_correction=np.nan):
     cuts = settings.calibration
     sky = SkyCoord([row[0] for row in catalog])
     xy = frame.pixels(sky)
@@ -169,11 +235,10 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
     aperture_isolated = matched[nearest > aperture_separation]
     eligible = np.zeros(len(catalog), dtype=bool)
     eligible[psf_isolated] = True
-    centering = settings.centering.standards
-    psf_xy = psf.centers(data, frame.mask, det_xy[index[psf_isolated]], fwhm, centering,
-                         cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
+    # Fit standard positions freely from the matched detections.
+    psf_xy = det_xy[index[psf_isolated]]
     fit = psf.fit(data, frame.mask, error, model, psf_xy, fwhm, det_xy, options=settings.psf,
-                  isolation=settings.isolation, fixed_center=centering != 'psf')
+                  isolation=settings.isolation, background=settings.psf.background_standards)
     flux = np.full(len(catalog), np.nan)
     flux_error = flux.copy()
     flags = np.full(len(catalog), 128)
@@ -190,9 +255,8 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
                   names=('id', 'ra_deg', 'dec_deg', 'x', 'y', 'mag_catalog', 'mag_catalog_err',
                          'match_arcsec', 'flux', 'flux_err', 'fit_flags', 'mag_psf', 'mag_input',
                          'mag_input_err', 'eligible'))
-    # Measure the eligible aperture standards independently with the configured centering method.
-    aperture_xy = psf.centers(data, frame.mask, det_xy[index[aperture_isolated]], fwhm, centering,
-                              cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
+    # Use detection positions for the independent aperture calibration.
+    aperture_xy = det_xy[index[aperture_isolated]]
     measured = aperture.measure(data, frame.mask, variance, aperture_xy, [radius],
                                annulus, sky_mask=sky_mask)
     aperture_flux, aperture_flux_err = np.full(len(catalog), np.nan), np.full(len(catalog), np.nan)
@@ -206,7 +270,9 @@ def _calibrate(frame, data, variance, error, model, catalog, detections, fwhm, s
     table['nearest_neighbor_px'] = np.full(len(table), np.nan)
     table['nearest_neighbor_px'][matched] = nearest
     table.meta.update({'aperture_radius_px': radius, 'aperture_reference_px': aperture_correction.REFERENCE_RADIUS * fwhm,
-                       'aperture_correction_mag': float(correction)})
+                       'aperture_correction_mag': float(correction),
+                       'psf_normalization_px': model.meta['normalization_radius_px'],
+                       'psf_correction_mag': float(psf_correction)})
     derived, uncertainty, aperture_zp = calibration.fit_methods(table, starting_zp, clip_sigma=cuts.clip_sigma)
     table.meta.update({'starting_zp': starting_zp, 'in_image': int(in_field.sum()),
                        'match_radius_arcsec': match_arcsec, 'match_radius_mode': match_mode,
@@ -280,6 +346,7 @@ class ImageAnalysis:
     psf_status: str
     residual: np.ndarray
     training: np.ndarray
+    candidates: Table
 
     # Keep the existing count available for terminal and table summaries.
     @property
@@ -300,21 +367,6 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
     image_for_seeing = np.where(frame.mask, np.nan, frame.data)
     background = sources.source_image(image_for_seeing)
     data, valid, noise, sky = background
-    if args.fwhm is None:
-        profiles, shape = seeing.measure_profiles_with_elongation(
-            image_for_seeing, None if elongation == 'auto' else elongation,
-            background=background, report=report, options=settings.seeing)
-        fwhm, scatter = profiles.seeing()
-        seeds = profiles.positions
-        width = f'{quantity(fwhm, scatter)} +/- {quantity(scatter, scatter)} px'
-        if frame.scale_source != 'assumed':
-            angular_error = scatter * frame.scale
-            width += f'; {quantity(fwhm * frame.scale, angular_error)} +/- {quantity(angular_error, angular_error)} arcsec'
-        report(f'FWHM: {width} (median and stellar scatter).')
-    else:
-        fwhm, scatter, seeds = args.fwhm, np.nan, None
-        angular = '' if frame.scale_source == 'assumed' else f' ({quantity(fwhm * frame.scale)} arcsec)'
-        report(f'FWHM: supplied {quantity(fwhm)} px{angular}.')
     # Let explicit detector parameters override the available count-image FITS metadata.
     gain = frame.gain if args.gain is None else args.gain
     ron, ron_source = _read_noise(frame, args.ron)
@@ -325,7 +377,26 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
         source = 'header' if args.gain is None else 'override'
         ron_label = f'; readout RMS {quantity(ron)} electrons ({ron_source})'
         report(f'Noise inputs: gain {quantity(gain)} electrons per input unit ({source}){ron_label}.')
+        report('')
     error = np.sqrt(np.where(frame.mask, 1, variance))
+    # Auto uses fitted stellar shapes even when a supplied FWHM fixes the geometry.
+    candidates = None
+    if args.fwhm is None or elongation == 'auto':
+        candidates = selection.profiles(image_for_seeing, background, variance, frame.mask,
+                                        settings.seeing, report, fixed=args.fwhm is not None)
+    if args.fwhm is None:
+        measured = candidates[candidates['selected']]
+        seeing_positions = sources.positions(measured)
+        fwhm, scatter = float(np.median(measured['width'])), float(np.std(measured['width']))
+        width = f'{quantity(fwhm, scatter)} +/- {quantity(scatter, scatter)} px'
+        if frame.scale_source != 'assumed':
+            angular_error = scatter * frame.scale
+            width += f'; {quantity(fwhm * frame.scale, angular_error)} +/- {quantity(angular_error, angular_error)} arcsec'
+        report(f'FWHM: {width} (median and stellar scatter).')
+    else:
+        fwhm, scatter, seeing_positions = args.fwhm, np.nan, np.empty((0, 2))
+        angular = '' if frame.scale_source == 'assumed' else f' ({quantity(fwhm * frame.scale)} arcsec)'
+        report(f'FWHM: supplied {quantity(fwhm)} px{angular}.')
     report(f'Sky RMS: {quantity(noise)} input units; uncertainty model: {noise_basis.replace("_", " ")}.')
     report('')
     detections, labels = sources.detect(data, valid, fwhm, deblend=args.deblend, report=report,
@@ -336,13 +407,12 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
         raise PhotometryError('Fewer than three science detections')
     report('')
     detection_xy = sources.positions(detections)
-    seeing_positions = np.empty((0, 2)) if seeds is None else seeds
-    if seeds is None:
-        seeds, shape = _seed_positions(detections, fwhm, elongation, settings.isolation.training_fwhm)
-        report(f'Fixed-FWHM PSF screening: 1 < source width < {quantity(1.7 * fwhm)} px, '
-               f'{quantity(shape.minimum)} <= major/minor < {quantity(shape.maximum)}, nearest neighbor farther '
-               f'than {quantity(settings.isolation.training_fwhm * fwhm)} px.')
-    report(f'Initial PSF: {len(seeds)} candidates for at most {settings.psf.initial_max_stars} PSF cutouts.')
+    # Evaluate integrated S/N and nearby flux before selecting either training list.
+    if candidates is None:
+        candidates = selection.fixed_candidates(detections, labels, variance, fwhm, settings)
+    pool = selection.screen(candidates, detections, data, frame.mask, error, fwhm, settings, report)
+    seeds = sources.positions(pool)
+    shape = seeing.ElongationSelection(maximum=np.inf if elongation == 'auto' else elongation)
     percent_cutoff = datamax_percentage(datamax_setting) is not None
     if datamax is not None:
         source = f'{datamax_setting} of saturation' if percent_cutoff else 'explicit'
@@ -351,19 +421,25 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
         report('PSF training datamax: unavailable (no positive saturation level).')
 
     # Construct a second PSF on neighbor-cleaned data, with an explicit initial-model fallback.
+    training_sky_mask = labels != 0
     model, stars, psf_flux = psf.build(data, frame.mask, seeds, fwhm, settings.psf.initial_max_stars,
-                                      datamin=datamin, datamax=datamax, options=settings.psf)
+                                      datamin=datamin, datamax=datamax, options=settings.psf, scores=pool['score'],
+                                      sky_mask=training_sky_mask, report=report)
     # Keep the training scale for neighbor fits so normalization cannot change their selection.
     norm_radius = settings.psf.normalization_fwhm * fwhm
     first_model, scale = psf.normalize(model, norm_radius)
     report(f'PSF unit-flux radius: {quantity(norm_radius)} px ({quantity(settings.psf.normalization_fwhm)} x FWHM).')
     initial_psf_stars = len(stars)
+    if initial_psf_stars < min(15, settings.psf.initial_max_stars):
+        report(f'WARNING: only {initial_psf_stars} initial PSF stars. Check S/N, isolation and stamp limits.')
+
     psf.report_training(report, 'initial', data, frame.mask, model, stars, fwhm)
     psf_status = 'refined'
     try:
         refined, refined_stars, refined_flux, residual, training = psf.refine(
             data, frame.mask, error, model, stars, detection_xy, fwhm, deblend=args.deblend, report=report,
-            datamin=datamin, datamax=datamax, settings=settings, elongation=shape)
+            datamin=datamin, datamax=datamax, settings=settings, elongation=shape, pool=pool,
+            sky_mask=training_sky_mask)
         model, scale = psf.normalize(refined, norm_radius)
         stars, psf_flux = refined_stars, refined_flux
     except PhotometryError as problem:
@@ -377,7 +453,7 @@ def prepare_image(frame, args, report=print, *, datamin=None, datamax=None):
 
     return ImageAnalysis(data, valid, sky, noise, variance, error, noise_basis, fwhm, scatter, seeing_positions,
                          detections, labels, model, first_model, initial_psf_stars, stars, psf_flux,
-                         psf_status, residual, training)
+                         psf_status, residual, training, candidates)
 
 
 # Export the positions and amplitudes of the adopted PSF training stars.
@@ -429,15 +505,25 @@ def run(args, *, report=print):
     radii = [*(value / frame.scale for value in settings.aperture.radii_arcsec),
              *(value * fwhm for value in settings.aperture.radii_fwhm), *settings.aperture.radii_px]
     correction_radii = list(dict.fromkeys([*radii, aperture_radius, depth_radius]))
+    # Sample the PSF normalization radius on the same growth curve without moving the sky annulus.
+    norm_radius = model.meta['normalization_radius_px']
+    if norm_radius not in correction_radii and norm_radius <= aperture_correction.GROWTH_RADII[-1] * fwhm:
+        correction_radii.append(norm_radius)
     sky_mask = labels != 0
     all_corrections, annulus = aperture_correction.derive(
-        training, frame.mask, variance, stars, correction_radii, fwhm, sky_mask=sky_mask, options=settings.aperture)
+        training, frame.mask, variance, stars, correction_radii, fwhm, sky_mask=sky_mask,
+        labels=labels, norm_radius=norm_radius, options=settings.aperture)
     corrections = all_corrections[[*(correction_radii.index(radius) for radius in radii), -1]]
-    correction = all_corrections['correction'][correction_radii.index(aperture_radius)]
-    depth_correction = all_corrections['correction'][correction_radii.index(depth_radius)]
+    # Keep the fitted PSF flux scale intact. Only the comparison uses the 10-FWHM reference.
+    by_radius = dict(zip(correction_radii, all_corrections['correction']))
+    correction = by_radius[aperture_radius]
+    depth_correction = by_radius[depth_radius]
+    psf_correction = all_corrections.meta['growth_correction_mag']
     standards, zp, zp_error, aperture_zp = _calibrate(
         frame, data, variance, error, model, standard_rows, detections, fwhm, args.zeropoint,
-        aperture_radius, annulus, sky_mask, correction, report, settings)
+        aperture_radius, annulus, sky_mask, correction, report, settings, psf_correction=psf_correction)
+    # Carry the diagnostic through saved calibrations and the target summary.
+    standards.meta.update(all_corrections.meta)
     standards.meta.update(catalog_meta)
     report(f'Aperture reference radius: {quantity(corrections["reference_px"][0])} px; '
            f'sky annulus {quantity(annulus[0])} to {quantity(annulus[1])} px.')
@@ -462,11 +548,8 @@ def run(args, *, report=print):
     detection_options = dict(deblend=args.deblend, threshold=settings.detection.threshold_sigma,
                              min_area=settings.detection.min_area)
     if len(removal_xy):
-        centering = settings.centering.subtract_list
-        removal_centers = psf.centers(working, frame.mask, removal_xy, fwhm, centering,
-                                      cbox_px=settings.centering.cbox_px, cbox_fwhm=settings.centering.cbox_fwhm)
-        removed = psf.fit(working, frame.mask, error, model, removal_centers, fwhm, detection_xy,
-                          options=settings.psf, isolation=settings.isolation, fixed_center=centering != 'psf')
+        _, removed, removal_records = _centered_fit(
+            working, frame.mask, error, model, removal_xy, detection_xy, fwhm, 'subtract_list', settings, report)
         count = int(psf.usable(removed).sum())
         if count:
             working = psf.subtract(working, model, removed, fwhm)
@@ -478,7 +561,7 @@ def run(args, *, report=print):
     if len(contaminant_xy):
         contaminant_table, fitted = _measure_source(
             working, frame, variance, error, model, contaminant_xy, sources.positions(final_detections), fwhm,
-            radii, annulus, sky_mask, args.zeropoint, corrections, zp, aperture_zp, 'contaminant', settings)
+            radii, annulus, sky_mask, args.zeropoint, corrections, zp, aperture_zp, 'contaminant', settings, report=report)
         if make_diagnostic:
             diagnostic_sources.append(_diagnostic_source(
                 'Contaminant', args.source[0], contaminant_table, working, frame, variance,
@@ -494,7 +577,7 @@ def run(args, *, report=print):
     target_sky_mask = final_labels != 0
     target, fitted = _measure_source(
         working, frame, variance, error, model, target_xy, sources.positions(final_detections), fwhm,
-        radii, annulus, target_sky_mask, args.zeropoint, corrections, zp, aperture_zp, 'target', settings)
+        radii, annulus, target_sky_mask, args.zeropoint, corrections, zp, aperture_zp, 'target', settings, report=report)
     if make_diagnostic:
         diagnostic_sources.insert(0, _diagnostic_source(
             'Target', args.source[-1], target, working, frame, variance, fwhm, annulus, target_sky_mask, aperture_zp))
@@ -523,6 +606,7 @@ def run(args, *, report=print):
     summary['reduced_chi2'] = [standards.meta['reduced_chi2']]
     # Include the independent aperture zeropoint and the paired-star consistency check.
     for name in ('aperture_fitted_zp', 'aperture_fitted_zp_err', 'aperture_minus_psf_zp', 'aperture_minus_psf_zp_err',
+                 'psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm_err',
                  'aperture_residual_rms_mag', 'aperture_reduced_chi2', 'paired_scatter_mag', 'paired_stars'):
         value = standards.meta[name]
         summary[name] = [np.nan if value is None else value]
@@ -530,10 +614,19 @@ def run(args, *, report=print):
     summary['aperture_reference_px'] = [standards.meta['aperture_reference_px']]
     summary['growth_outer_radius_px'] = [corrections.meta['growth_outer_radius_px']]
     summary['growth_flux_multiplier'] = [corrections.meta['growth_flux_multiplier']]
+    for name in ('growth_correction_mag', 'psf_wing_correction_mag', 'delta_c_mag', 'wing_stars',
+                 'wing_beta', 'wing_status'):
+        if name in standards.meta:
+            summary[name] = [standards.meta[name]]
     summary.meta.update({'version': __version__, 'uncertainty': analysis.noise_basis,
                          'exptime_seconds': frame.exposure,
                          'gain': frame.gain if args.gain is None else args.gain,
                          'ron_electrons': _read_noise(frame, args.ron)[0]})
+    # Retain the selected sky treatments with the photometric results.
+    summary.meta.update({k: v for k, v in vars(settings.psf).items() if k.startswith('background_')})
+    # Record the configured training selection even for runs with no diagnostic figure.
+    summary.meta.update(psf_ranking=settings.psf.ranking, l_snr=settings.psf.l_snr,
+                        elongation=settings.seeing.elongation, psf_isolation_weight=settings.isolation.weight)
     summary.meta.update(catalog_meta)
     tables = {'target': target, 'calibration': standards}
     if args.full:
@@ -557,6 +650,8 @@ def run(args, *, report=print):
         for name in removed.colnames[1:]:
             table[name] = np.full(len(table), 128 if name == 'flags' else np.nan)
             table[name][np.asarray(removed['id'], int) - 1] = removed[name]
+        for key in ('center_status', 'center_steps', 'big_shift'):
+            table[key] = [record[key] for record in removal_records]
         tables['subtraction_list'] = table
 
     # Stage output files alongside the requested directory before publishing them together.
@@ -594,9 +689,11 @@ def run(args, *, report=print):
         # Compose the optional figure before publishing the run directory.
         if make_diagnostic:
             from . import diagnostic
+            diagnostic.plot_selection(stage / 'selection.png', analysis, args.image.name)
             reference = catalog.diagnostic_reference(frame, args.image, catalog_meta)
             diagnostic.plot(stage / diagnostic.FILENAME, name=args.image.name, frame=frame, reference=reference, after=working,
-                            residual=final_residual, sky=sky, target_xy=target_xy[0], fwhm=fwhm, scatter=analysis.scatter,
+                            residual=final_residual, sky=sky, target_xy=(target['x'][-1], target['y'][-1]),
+                            fwhm=fwhm, scatter=analysis.scatter,
                             seeing_positions=analysis.seeing_positions, standards=standards,
                             measurements=diagnostic_sources, model=model, depth=(depth_mag, depth_error, limits),
                             subtracted=working is not data)

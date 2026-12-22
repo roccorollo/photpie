@@ -64,15 +64,22 @@ class PhotometryTests(unittest.TestCase):
             self.assertEqual(settings.psf.flux_aperture_fwhm, 2.)
             self.assertEqual(settings.psf.normalization_fwhm, 2.)
             self.assertEqual(settings.psf.datamax, '20%')
+            # Keep standard calibration on the map while fitting local sky for other roles.
+            for role in ('target', 'contaminant', 'standards', 'subtract_list'):
+                key = 'background_' + role
+                self.assertIn(key + ' = ', generated.read_text())
+                self.assertEqual(getattr(settings.psf, key), 'map' if role == 'standards' else 'constant')
             self.assertIn('datamax = "20%"', generated.read_text())
             self.assertEqual(settings.seeing.min_area, 9)
             self.assertEqual(settings.seeing.peak_sigma, 10.)
             self.assertEqual(settings.seeing.min_stars, 10)
-            self.assertEqual(settings.psf.refined_max_stars, 55)
+            self.assertEqual(settings.psf.refined_max_stars, 25)
+            self.assertEqual(settings.psf.oversampling, 1)
+            self.assertNotIn('oversampling', generated.read_text())
             self.assertEqual(settings.centering.target, 'com')
-            self.assertEqual(settings.centering.subtract_list, 'com')
-            self.assertEqual(settings.centering.cbox_px, 'auto')
-            self.assertIn('cbox_px = "auto"', generated.read_text())
+            self.assertEqual(settings.centering.contaminant, 'com')
+            self.assertEqual(settings.centering.max_distance_fwhm, 3.)
+            self.assertNotIn('cbox_px', generated.read_text())
             self.assertEqual(settings.aperture.depth_fwhm, 1.5)
             self.assertNotEqual(subprocess.run(command, cwd=folder, capture_output=True).returncode, 0)
             full_folder = folder / 'full'
@@ -82,6 +89,9 @@ class PhotometryTests(unittest.TestCase):
             full_tokens, full_settings = config.load(full_template)
             self.assertEqual(full_tokens, tokens)
             self.assertEqual(full_settings, settings)
+            self.assertIn('oversampling = 1', full_template.read_text())
+            self.assertEqual(settings.isolation.weight, 'cubic')
+            self.assertIn('weight = "cubic"', full_template.read_text())
             self.assertIn('# aperture_isolation_fwhm = 4.0', full_template.read_text())
             self.assertNotIn('aperture_isolation_fwhm', generated.read_text())
             for section, keys in config.FULL_TEMPLATE_FIELDS.items():
@@ -98,8 +108,9 @@ class PhotometryTests(unittest.TestCase):
                 '[run]\nimage = "image.fits"\nstandards = "standards.txt"\nzeropoint = 20.0\n'
                 'coordinates = [1.0, 0.0]\noutput = "measurements"\nfull = true\nplot = true\n'
                 '[detection]\nthreshold_sigma = 1.7\nmin_area = 5\n'
+                '[isolation]\nweight = "moffat"\n'
                 '[psf]\nstamp_fwhm = 2.3\nnormalization_fwhm = 1.75\noversampling = 1\ndatamax = "3%"\n'
-                '[centering]\ntarget = "fixed"\nstandards = "gaussian"\ncbox_fwhm = 2.0\n'
+                '[centering]\ntarget = "fixed"\ncontaminant = "gaussian"\ntarget_cbox_fwhm = 2.0\n'
                 '[aperture]\nradii_fwhm = []\nradii_arcsec = []\nradii_px = [5.0, 4.0]\n'
                 'annulus_inner_fwhm = 5.5\nannulus_width_fwhm = 2.5\ndepth_fwhm = 1.4\n'
                 '[calibration]\nmatch_arcsec = 0.8\nclip_sigma = 4.0\n')
@@ -108,6 +119,7 @@ class PhotometryTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stderr)
             output = folder / 'measurements'
+            self.assertEqual(Table.read(output / 'summary.ecsv').meta['psf_isolation_weight'], 'moffat')
             target = Table.read(output / 'target.ecsv')
             calibration = Table.read(output / 'calibration.ecsv')
             limits = Table.read(output / 'upper_limits.ecsv')
@@ -117,6 +129,28 @@ class PhotometryTests(unittest.TestCase):
             self.assertTrue((output / 'diagnostic.png').read_bytes().startswith(b'\x89PNG'))
             self.assertAlmostEqual(target['x'][-1], 214.25)
             self.assertAlmostEqual(target['y'][-1], 176.1)
+            # Reconstruct corrected aperture magnitudes directly from the measured counts.
+            selected = calibration[calibration['aperture_used']]
+            meta = calibration.meta
+            self.assertAlmostEqual(meta['aperture_radius_px'], 2 * fwhm)
+            raw = 24.7 - 2.5 * np.log10(selected['aperture_flux'] / fits.getval(folder / 'image.fits', 'EXPTIME'))
+            corrected = raw + meta['aperture_correction_mag']
+            np.testing.assert_allclose(selected['aperture_mag_input'], corrected, rtol=0, atol=1e-10)
+
+            # Compare the two independent fits after applying the correction exactly once.
+            weights = 1 / (selected['aperture_mag_input_err']**2 + selected['mag_catalog_err']**2)
+            offset = np.average(selected['mag_catalog'] - corrected, weights=weights)
+            self.assertAlmostEqual(meta['aperture_minus_psf_zp'], 24.7 + offset - meta['fitted_zp'])
+
+            # Convert from the custom PSF radius, independently of the calibration aperture.
+            corrections = Table.read(output / 'aperture_corrections.ecsv')
+            match = np.isclose(corrections['radius_px'], 1.75 * fwhm)
+            self.assertEqual(match.sum(), 1)
+            self.assertAlmostEqual(meta['growth_correction_mag'], corrections['correction'][match][0])
+            self.assertIn('delta_c_mag', meta)
+            expected = meta['fitted_zp'] - corrections['correction'][match][0]
+            self.assertAlmostEqual(meta['psf_zp_10fwhm'], expected)
+            self.assertAlmostEqual(meta['aperture_minus_psf_zp_10fwhm'], 24.7 + offset - expected)
             self.assertAlmostEqual(calibration.meta['starting_zp'], 24.7)
             self.assertAlmostEqual(calibration.meta['match_radius_arcsec'], .8)
             self.assertEqual(calibration.meta['match_radius_mode'], 'fixed')
@@ -134,7 +168,7 @@ class PhotometryTests(unittest.TestCase):
     def test_integer_settings(self):
         for section, keys in [('seeing', ('min_area', 'min_stars')), ('detection', ('min_area',)),
                               ('psf', ('max_iters', 'oversampling', 'initial_max_stars', 'refined_max_stars')),
-                              ('centering', ('cbox_px',))]:
+                              ('centering', ('target_cbox_px', 'contaminant_cbox_px', 'max_iters'))]:
             for key in keys:
                 with self.subTest(section=section, key=key):
                     settings = config.settings({section: {key: 3.0}})
@@ -160,8 +194,11 @@ class PhotometryTests(unittest.TestCase):
                 ({'psf': {'datamax': 'three%'}}, 'Invalid value'),
                 ({'centering': {'cbox_px': 4}}, 'Invalid value'),
                 ({'centering': {'cbox_px': 7.5}}, 'Invalid value'),
-                ({'centering': {'cbox_px': 7, 'cbox_fwhm': 1.5}}, 'auto'),
+                ({'centering': {'standards': 'fixed'}}, 'Unknown setting'),
+                ({'centering': {'subtract_list': 'fixed'}}, 'Unknown setting'),
+                ({'centering': {'max_distance_fwhm': 0}}, 'Invalid value'),
                 ({'centering': {'cbox_fwhm': 0}}, 'Invalid value'),
+                ({'psf': {'background_target': 'unknown'}}, 'Invalid value'),
                 ({'psf': {'fit_half_width_px': 0}}, 'Invalid value'),
                 ({'seeing': {'isolation_widths': 0}}, 'Invalid value'),
                 ({'isolation': {'training_fwhm': 0.0}}, 'Invalid value'),
@@ -353,7 +390,7 @@ class PhotometryTests(unittest.TestCase):
                     if clean:
                         expected_files.update({'target_image.fits', 'contaminant.ecsv', 'subtraction_list.ecsv'})
                     if '-p' in options:
-                        expected_files.add('diagnostic.png')
+                        expected_files.update({'diagnostic.png', 'selection.png'})
                         self.assertTrue((out / 'diagnostic.png').read_bytes().startswith(b'\x89PNG'))
                     if full:
                         summary = Table.read(out / 'summary.ecsv')[0]

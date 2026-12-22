@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 4.3.0
+
+- Learn the stellar locus in FWHM, magnitude and elongation with
+  `-e auto`. Keep numeric elongation limits and the standalone seeing tool.
+- Rank PSF candidates by integrated S/N after shape and isolation screening.
+  Keep optional ranking methods `R` and `E`, and limit both PSF passes to
+  25 training stars by default. Report sparse selections and save a selection
+  figure with `-p` or `-g`.
+- Default to native ePSF sampling. The full TOML template exposes the
+  sampling control and the optional Moffat isolation weight (beta 2.5).
+  The default isolation weight remains cubic, normalized at 3 FWHM.
+- Subtract the masked, sigma-clipped residual sky at 5–7 FWHM from every
+  training stamp. Skip stamps with insufficient sky pixels or non-positive
+  starting flux and consider the next ranked star.
+- Use iterative centroiding and optional PSF refinement for targets,
+  contaminants and listed sources. Give the target and contaminant
+  independent centering controls. Warn and fit at the input position above
+  a displacement of 3 FWHM by default.
+- Fit a constant residual sky by default for targets, contaminants and
+  subtraction lists. Calibration uses the background map by default.
+  Record fit modes and include shared sky covariance in grouped flux errors.
+- Report stellar growth and PSF wing corrections and their difference.
+  Compare PSF and aperture zeropoints at 10 FWHM for the 2σ warning,
+  preserving each method's calibrated magnitudes and raw zeropoint.
+
 ## 4.2.0
 
 - Normalize new PSFs to unit flux within `[psf].normalization_fwhm` × FWHM

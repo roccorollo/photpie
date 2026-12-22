@@ -354,6 +354,43 @@ class StageTests(unittest.TestCase):
         self.assertAlmostEqual(large[-1], 1.)
         self.assertTrue(np.isnan(aperture_correction.fit_growth(curves[:2])[1]))
 
+    # Recover the missing flux of an analytic PSF at two core normalizations.
+    def test_wing_integral(self):
+        edges = np.linspace(1.5, 5., 15)
+        energy = aperture_correction.encircled_energy
+        for radius in (1.75, 2.):
+            # The annular surface brightness is expressed per unit core flux.
+            ring = np.diff(energy(edges, .4)) / (np.pi * np.diff(edges**2) * energy(radius, .4))
+            wing, beta, status = aperture_correction._wing_fit([ring] * 4, edges, radius)
+            expected = -2.5 * np.log10(energy(10., .4) / energy(radius, .4))
+            self.assertEqual(status, 'ok')
+            self.assertAlmostEqual(beta, 2.5, places=5)
+            self.assertAlmostEqual(wing, expected, places=6)
+
+        # Insufficient or negative wings must never force a positive extrapolated flux.
+        for profiles in ([ring] * 2, [-ring] * 5):
+            self.assertTrue(np.isnan(aperture_correction._wing_fit(profiles, edges, 2.)[0]))
+
+    # Compare pixel measurements to an analytic Moffat and check the diagnostic sign.
+    def test_wing_photometry(self):
+        y, x = np.indices((240, 240))
+        xy = [(60., 60.), (60., 180.), (180., 60.), (180., 180.)]
+        scale = 6 / (2 * np.sqrt(2**(1 / 3) - 1))
+        image = sum(1000 * (1 + ((x-i)**2 + (y-j)**2) / scale**2)**-3 for i, j in xy)
+        mask = np.zeros_like(image, dtype=bool)
+
+        # A labeled companion should not affect the fitted wings.
+        labels = np.zeros_like(x)
+        labels[:, 75:77] = 2
+        image[:, 75:77] += 5000
+        table, _ = aperture_correction.derive(image, mask, None, xy, [12.], 6.,
+                                              sky_mask=labels != 0, labels=labels, norm_radius=12.)
+        meta = table.meta
+        self.assertEqual(meta['wing_stars'], 4)
+        self.assertAlmostEqual(meta['psf_wing_correction_mag'], -.04149, delta=.004)
+        self.assertEqual(meta['growth_correction_mag'], table['correction'][0])
+        self.assertAlmostEqual(meta['delta_c_mag'], meta['psf_wing_correction_mag'] - table['correction'][0])
+
     # Compare independently calibrated standards with a known raw normalization difference.
     def test_independent_zeropoints(self):
         mag = np.arange(16., 21.)
@@ -361,6 +398,8 @@ class StageTests(unittest.TestCase):
                        'mag_input': mag - .25, 'mag_input_err': [.02] * 5, 'eligible': [True] * 5,
                        'aperture_mag_input': mag - .3125, 'aperture_mag_input_err': [.02] * 5,
                        'aperture_eligible': [True] * 5})
+        # A known correction converts the PSF zeropoint to the same reference.
+        table.meta.update(aperture_correction_mag=-.0625, psf_correction_mag=-.0625)
         psf_zp, psf_error, aperture_zp = calibration.fit_methods(table, 25.)
         self.assertAlmostEqual(psf_zp, 25.25)
         self.assertAlmostEqual(aperture_zp, 25.3125)
@@ -370,16 +409,24 @@ class StageTests(unittest.TestCase):
         np.testing.assert_allclose(table['aperture_minus_psf_mag'], 0., atol=1e-12)
         messages = []
         calibration.report_comparison(table, messages.append)
-        self.assertTrue(messages[-1].startswith('WARNING:'))
-        self.assertIn('2σ', messages[-1])
+        self.assertAlmostEqual(table.meta['psf_zp_10fwhm'], aperture_zp)
+        self.assertAlmostEqual(table.meta['aperture_minus_psf_zp_10fwhm'], 0.)
+        self.assertFalse(any(line.startswith('WARNING:') for line in messages))
+
+        # Unidentified legacy PSF scales cannot support a comparison.
+        del table.meta['psf_correction_mag']
+        calibration.fit_methods(table, 25.)
+        self.assertTrue(np.isnan(table.meta['aperture_minus_psf_zp_10fwhm']))
+        table.meta['psf_correction_mag'] = 0.
+        calibration.fit_methods(table, 25.)
         # Catalog errors cancel for identical weights, leaving two measurement variances.
         expected = np.sqrt(2 * .02**2 / 5)
         self.assertAlmostEqual(table.meta['aperture_minus_psf_zp_err'], expected)
         # Check both signs and the strict boundary independently of fit rounding.
-        table.meta['aperture_minus_psf_zp_err'] = .0625
+        table.meta['aperture_minus_psf_zp_10fwhm_err'] = .0625
         for significance in (-2.5, -2., -1.5, 1.5, 2., 2.5):
             with self.subTest(significance=significance):
-                table.meta['aperture_minus_psf_zp'] = significance * .0625
+                table.meta['aperture_minus_psf_zp_10fwhm'] = significance * .0625
                 messages.clear()
                 calibration.report_comparison(table, messages.append)
                 self.assertEqual(any(message.startswith('WARNING:') for message in messages),

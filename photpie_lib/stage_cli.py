@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 from astropy.coordinates import SkyCoord
+from astropy.io import fits
 from astropy.table import Table
 
 from . import PhotometryError, __version__
@@ -123,6 +124,20 @@ def _calibrate(parser, argv):
     for name in ('eligible', 'aperture_eligible'):
         if name in table.colnames:
             table[name] = table[name] & retained
+    # Older calibration tables need the original PSF header to identify its flux radius.
+    model_path = args.table.with_name('psf.fits')
+    if 'aperture_mag_input' in table.colnames and 'psf_correction_mag' not in table.meta and model_path.is_file():
+        header = fits.getheader(model_path)
+        radius = header.get('PSFNORM', np.nan)
+        reference = table.meta.get('aperture_reference_px', np.nan)
+        if np.isfinite(radius) and np.isclose(reference, 10 * header.get('FWHMPIX', np.nan)):
+            table.meta['psf_normalization_px'] = radius
+            if np.isclose(radius, table.meta.get('aperture_radius_px', np.nan)):
+                table.meta['psf_correction_mag'] = table.meta.get('aperture_correction_mag', np.nan)
+            else:
+                table.meta['psf_correction_mag'] = _legacy_correction(args.table, radius)
+
+    # Refit on the original magnitude scales and compare at the common reference.
     fitted, error, _ = calibration.fit_methods(table, zeropoint, clip_sigma=args.clip_sigma)
     table.meta.update({'starting_zp': zeropoint, 'clip_sigma': args.clip_sigma})
 

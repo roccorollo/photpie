@@ -100,7 +100,7 @@ def stellar_candidate_mask(analysis: SourceAnalysis) -> np.ndarray:
 
 
 # Segment once and select candidate areas from the rough stellar population, preserving every neighbour.
-def prepare_source_analysis(image, elongation=DEFAULT_ELONGATION, *, background=None, options=DEFAULTS.seeing):
+def prepare_source_analysis(image, elongation=DEFAULT_ELONGATION, *, background=None, options=DEFAULTS.seeing, locus=False):
     if elongation is not None and (not np.isfinite(elongation) or elongation <= 1):
         raise PhotometryError('Elongation must be finite and greater than 1, or auto')
     selection = ElongationSelection(maximum=np.inf if elongation is None else elongation)
@@ -116,7 +116,10 @@ def prepare_source_analysis(image, elongation=DEFAULT_ELONGATION, *, background=
               & (widths <= min(MAX_STAR_FWHM, min(image.shape)/6)))
     bright &= selection.accepts(shapes) & (peaks >= options.peak_sigma * noise)
     samples = np.sort(widths[bright])
-    if len(samples):
+    if locus:
+        # The magnitude-dependent locus uses no preliminary width window.
+        coarse = 0.
+    elif len(samples):
         # The densest factor-1.6 width interval reduces sensitivity to a few extended objects or defects.
         ends = np.searchsorted(samples, samples*1.6, side='right')
         start = int(np.argmax(ends-np.arange(len(samples))))
@@ -138,7 +141,7 @@ def prepare_source_analysis(image, elongation=DEFAULT_ELONGATION, *, background=
     analysis = SourceAnalysis(segments.data, noise, catalogue, eligible, coarse, area,
                               xy, neighbours, selection, options)
     # Learn the elongation band before filtering the final sample.
-    if elongation is None:
+    if elongation is None and not locus:
         pool = stellar_candidate_mask(analysis)
         analysis.elongation = automatic_elongation(shapes[pool])
     return analysis
@@ -150,7 +153,7 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
                          fallback_noise: float, *, grow_cutout: bool = True,
                          selection: ElongationSelection | None = None,
                          covariance: np.ndarray | None = None,
-                         peak_sigma=DEFAULTS.seeing.peak_sigma) -> tuple[float, float] | None:
+                         peak_sigma=DEFAULTS.seeing.peak_sigma, with_ratio=False):
     selection = ElongationSelection() if selection is None else selection
     extended_shape = selection.minimum != 1. or selection.maximum != DEFAULT_ELONGATION
     radius = min(max(6, int(np.ceil(2*width))), int(max_radius))
@@ -248,10 +251,11 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
     eigenvalues = np.linalg.eigvalsh([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
     fitted_width = GAUSSIAN_FWHM_FACTOR*np.sqrt(np.mean(eigenvalues))
     core = np.hypot(px-dx, py-dy) < fitted_width
+    ratio = np.sqrt(eigenvalues[1]/eigenvalues[0]) if eigenvalues[0] > 0 else np.inf
     if (not fit.success or not np.isfinite(fit.x).all() or eigenvalues[0] <= 0 or
             np.any(fit.active_mask[3:5] != 0) or
             not 1.5 <= fitted_width <= min(MAX_STAR_FWHM, min(image.shape)/6) or
-            not selection.accepts(np.sqrt(eigenvalues[1]/eigenvalues[0])) or
+            not selection.accepts(ratio) or
             np.hypot(dx, dy) >= .45*width or peak < 5*local_noise or
             not .7 < fitted_width/width < 2 or not core.any() or
             np.median(np.abs(residual(fit.x)[core]))*local_noise > max(3*local_noise, .2*peak)):
@@ -261,18 +265,21 @@ def stellar_profile_fwhm(image: np.ndarray, labels: np.ndarray, label: int,
             min(int(max_radius), int(np.ceil(2*fitted_width))) > radius):
         return stellar_profile_fwhm(image, labels, label, position, fitted_width, max_radius,
                                     fallback_noise, grow_cutout=False, selection=selection, peak_sigma=peak_sigma,
+                                    with_ratio=with_ratio,
                                     covariance=np.array([[sx*sx, rho*sx*sy], [rho*sx*sy, sy*sy]])
                                     if extended_shape else None)
     if valid.sum() <= int(fitted_width+1)**2:
         return None
     # Integrate the fitted sky-subtracted Gaussian for the brightness diagnostic.
     flux = 2 * np.pi * peak * sx * sy * np.sqrt(1 - rho*rho)
+    if with_ratio:
+        return float(fitted_width), float(flux), float(ratio)
     return float(fitted_width), float(flux)
 
 
 # Collect the source IDs and widths of accepted profiles on the input grid.
 def _fit_stellar_profiles(image: np.ndarray, analysis: SourceAnalysis,
-                          selected: np.ndarray) -> list[tuple[int, float, float]]:
+                          selected: np.ndarray, *, with_ratio=False, locus=False):
     # Use QUAC's fitted-width consistency and isolation checks after the quality selection.
     catalogue = analysis.catalogue
     widths = np.asarray(catalogue.fwhm, dtype=float)
@@ -286,21 +293,20 @@ def _fit_stellar_profiles(image: np.ndarray, analysis: SourceAnalysis,
         fitted = stellar_profile_fwhm(
             image, analysis.labels, int(catalogue.labels[index]), analysis.positions[index],
             widths[index], np.floor(neighbour/2)-1, analysis.noise, peak_sigma=analysis.options.peak_sigma,
-            **options
+            with_ratio=with_ratio, **options
         )
         if (fitted is not None and neighbour > analysis.options.isolation_widths * fitted[0]
-                and .5*analysis.coarse_width <= fitted[0] <= 2*analysis.coarse_width):
+                and (locus or .5*analysis.coarse_width <= fitted[0] <= 2*analysis.coarse_width)):
             results.append((index, *fitted))
-    if len(results) < analysis.options.min_stars:
+    if not locus and len(results) < analysis.options.min_stars:
         raise PhotometryError(
             f'Only {len(results)} suitable stars for stellar FWHM estimation; need at least {analysis.options.min_stars}'
         )
     return results
 
-# Return fitted stellar profiles and the elongation interval used to select them.
-def measure_profiles_with_elongation(image, elongation=DEFAULT_ELONGATION, *,
-                                     background=None, report=None, selection=None, options=DEFAULTS.seeing):
-    analysis = prepare_source_analysis(image, elongation, background=background, options=options)
+# Apply the historical cuts for numeric limits and the standalone seeing command.
+def profile_candidates(analysis, report=None, selection=None):
+    options = analysis.options
     selected = stellar_candidate_mask(analysis)
     if selection is not None:
         selected &= selection(analysis)
@@ -308,7 +314,7 @@ def measure_profiles_with_elongation(image, elongation=DEFAULT_ELONGATION, *,
     if report is not None:
         lower, upper = analysis.moment_width_limits()
         shape = analysis.elongation
-        mode = 'automatic' if elongation is None else 'fixed'
+        mode = 'automatic' if shape.median is not None else 'fixed'
         report(f'Seeing selection: {len(analysis.catalogue)} segments; '
                f'{selected.sum()} profile candidates. Threshold {options.threshold_sigma:g}x sky RMS, '
                f'minimum area {analysis.minimum_area} pixels, peak at least '
@@ -319,6 +325,14 @@ def measure_profiles_with_elongation(image, elongation=DEFAULT_ELONGATION, *,
         report(f'Elongation ({mode}): {quantity(shape.minimum)} <= major/minor < {quantity(shape.maximum)}.')
         if shape.median is not None:
             report(f'Elongation sample: median {quantity(shape.median, shape.scatter)}, robust scatter {quantity(shape.scatter, shape.scatter)}.')
+    return selected
+
+
+# Return accepted profiles and the elongation interval for standalone callers.
+def measure_profiles_with_elongation(image, elongation=DEFAULT_ELONGATION, *,
+                                     background=None, report=None, selection=None, options=DEFAULTS.seeing):
+    analysis = prepare_source_analysis(image, elongation, background=background, options=options)
+    selected = profile_candidates(analysis, report, selection)
     fitted = _fit_stellar_profiles(image, analysis, selected)
     indices, widths, fluxes = np.asarray(fitted).T
     indices = indices.astype(int)

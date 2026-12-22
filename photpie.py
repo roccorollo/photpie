@@ -80,9 +80,9 @@ def main(argv=None):
                         help='seeing major/minor axis ratio cutoff or auto')
     pixel_scale_option(parser)
     parser.add_argument('-o', '--output', type=Path, help='new output directory')
-    parser.add_argument('-p', '--plot', action='store_true', help='save the combined diagnostic PNG')
+    parser.add_argument('-p', '--plot', action='store_true', help='save the diagnostic and selection PNGs')
     parser.add_argument('-g', '--graphics', action='store_true',
-                        help='save and open the combined diagnostic PNG in the system viewer')
+                        help='save both PNGs and open the combined diagnostic in the system viewer')
     parser.add_argument('--subtract-list', type=Path, help='optional RA DEC stars to remove before target fitting')
     saturation_option(parser)
     flux_units_option(parser, default=argparse.SUPPRESS)

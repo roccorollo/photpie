@@ -87,6 +87,13 @@ def fit_methods(table, starting_zp, *, clip_sigma=3):
     aperture_zp, aperture_error = fit_zeropoint(table, starting_zp, clip_sigma=clip_sigma, prefix='aperture_')
     common = np.asarray(table['used'] & table['aperture_used'])
     difference = np.nan if psf_zp is None or aperture_zp is None else aperture_zp - psf_zp
+    # Adding C to instrumental magnitudes subtracts C from the fitted zeropoint.
+    # The aperture fit already uses corrected magnitudes. Convert only the PSF scale.
+    correction = table.meta.get('psf_correction_mag')
+    psf_reference = np.nan if psf_zp is None or correction is None else psf_zp - correction
+    reference_difference = np.nan if aperture_zp is None else aperture_zp - psf_reference
+
+    # Paired residuals are invariant under a common shift of magnitudes and zeropoint.
     residual = np.full(len(table), np.nan)
     residual[common] = table['aperture_residual_mag'][common] - table['residual_mag'][common]
     table['aperture_minus_psf_mag'] = residual
@@ -94,6 +101,9 @@ def fit_methods(table, starting_zp, *, clip_sigma=3):
     difference_error = _difference_error(table, psf_error, aperture_error, common)
     table.meta.update({'aperture_fitted_zp': aperture_zp, 'aperture_fitted_zp_err': aperture_error,
                        'aperture_minus_psf_zp': difference, 'aperture_minus_psf_zp_err': difference_error,
+                       'psf_zp_10fwhm': psf_reference,
+                       'aperture_minus_psf_zp_10fwhm': reference_difference,
+                       'aperture_minus_psf_zp_10fwhm_err': difference_error if np.isfinite(reference_difference) else np.nan,
                        'paired_stars': int(common.sum()),
                        'paired_scatter_mag': scatter})
     return psf_zp, psf_error, aperture_zp
@@ -101,6 +111,14 @@ def fit_methods(table, starting_zp, *, clip_sigma=3):
 
 # Report the aperture fit and its comparison with the PSF-derived zeropoint.
 def report_comparison(table, report):
+    # Older saved calibrations have no measured wing profile.
+    meta = table.meta
+    if 'wing_status' in meta:
+        report(f"Corrections to 10 FWHM (mag): C_growth={quantity(meta['growth_correction_mag'])}, "
+               f"C_PSF={quantity(meta['psf_wing_correction_mag'])}, Delta_C={quantity(meta['delta_c_mag'])} "
+               f"({meta['wing_stars']} wing profiles, {meta['wing_status']}).")
+
+    # Report the original common-growth zeropoint comparison independently.
     if 'aperture_fitted_zp' not in table.meta:
         return
     zp = table.meta['aperture_fitted_zp']
@@ -110,14 +128,23 @@ def report_comparison(table, report):
     error = table.meta['aperture_fitted_zp_err']
     report(f'Aperture zeropoint: {quantity(zp, error)} +/- {quantity(error, error)} '
            f'using {int(table["aperture_used"].sum())} standards.')
-    difference = table.meta['aperture_minus_psf_zp']
-    if np.isfinite(difference):
-        error = table.meta['aperture_minus_psf_zp_err']
-        report(f'Aperture minus PSF zeropoint: {quantity(difference, error)} +/- {quantity(error, error)} mag; '
-               f'calibrated scatter {quantity(table.meta["paired_scatter_mag"])} mag '
-               f'across {table.meta["paired_stars"]} common standards.')
-        if abs(difference) > 2 * error:
-            report('WARNING: aperture and PSF zeropoints differ by more than twice the propagated uncertainty (2σ).')
+    # Retain the raw fit in the table for calibration and injection, even without a conversion.
+    if not np.isfinite(table.meta['aperture_minus_psf_zp']):
+        return
+    report(f'Calibrated scatter {quantity(table.meta["paired_scatter_mag"])} mag '
+           f'across {table.meta["paired_stars"]} common standards.')
+    difference = table.meta['aperture_minus_psf_zp_10fwhm']
+    if not np.isfinite(difference):
+        report('10 FWHM comparison unavailable: missing PSF growth correction.')
+        return
+
+    # A shared growth correction cancels in the difference. Formal errors condition on the curve.
+    error = table.meta['aperture_minus_psf_zp_10fwhm_err']
+    reference = quantity(table.meta['psf_zp_10fwhm'], table.meta['fitted_zp_err'])
+    report(f'At 10 FWHM: PSF ZP {reference}, aperture ZP {quantity(zp, table.meta["aperture_fitted_zp_err"])}.')
+    report(f'Aperture minus PSF zeropoint at 10 FWHM: {quantity(difference, error)} +/- {quantity(error, error)} mag.')
+    if abs(difference) > 2 * error:
+        report('WARNING: aperture and PSF zeropoints at 10 FWHM differ by more than twice the formal uncertainty (2σ).')
 
 
 # Render the fit and residuals using exactly the rows reported by calibration.

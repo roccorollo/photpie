@@ -9,19 +9,29 @@ from astropy.table import Table, vstack
 from photutils.aperture import CircularAperture
 from photutils.centroids import centroid_2dg, centroid_com
 from photutils.datasets import make_model_image
-from photutils.psf import EPSFBuilder, ImagePSF, PSFPhotometry, SourceGrouper, extract_stars
+from photutils.psf import EPSFBuilder, EPSFStar, EPSFStars, ImagePSF, PSFPhotometry, SourceGrouper, extract_stars
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from .reporting import quantity
 from . import PhotometryError
+from .aperture import _sky
 from .config import DEFAULTS, datamax_percentage
 from .fwhm import ElongationSelection
 from .sources import detect, merge_positions, nearest_neighbor_distance, positions, significant_peaks
+
+# Measure residual sky outside the stamp using radii in FWHM units.
+TRAINING_SKY_ANNULUS = (5, 7)
 
 
 # Convert a radius to the size of an odd square fit or model footprint.
 def _box(radius):
     return 2 * int(np.ceil(radius)) + 1
+
+
+# Resolve the integer half-width of the square ePSF training stamp.
+def stamp_radius(fwhm, options):
+    return int(np.ceil(options.stamp_fwhm * fwhm + options.stamp_padding_px))
 
 
 # Resolve the PSF-only upper training limit from the input image's saturation metadata.
@@ -36,10 +46,48 @@ def training_datamax(value, saturation):
     return value
 
 
+# Fill the training list in rank order after measuring and subtracting the residual sky.
+def _training_stamps(data, mask, candidates, fwhm, radius, limit, sky_mask, report):
+    inner, outer = TRAINING_SKY_ANNULUS
+    annulus = (inner * fwhm, outer * fwhm)
+    image = NDData(data, mask=mask)
+    selected = []
+    missing_sky = nonpositive = 0
+    offset = 0
+    # Extract only as many candidates as needed to fill the remaining slots.
+    while offset < len(candidates) and len(selected) < limit:
+        batch = candidates[offset:offset + limit - len(selected)]
+        offset += len(batch)
+        stamps = extract_stars(image, Table(batch, names=('x', 'y')), size=_box(radius))
+        for star in stamps.all_stars:
+            seed = batch[star.id_label - 1]
+            sky, _, _ = _sky(data, mask, seed, annulus, sky_mask)
+            if not np.isfinite(sky):
+                missing_sky += 1
+                continue
+            corrected = star.data - sky
+            if corrected[~star.mask].sum(dtype=float) <= 0:
+                nonpositive += 1
+                continue
+            # Photutils interpolates masked pixels for its initial flux estimate.
+            stamp = EPSFStar(corrected, weights=star.weights, cutout_center=star.cutout_center,
+                             origin=star.origin)
+            if not np.isfinite(stamp.flux) or stamp.flux <= 0:
+                nonpositive += 1
+                continue
+            selected.append((seed, stamp))
+    if report is not None:
+        report(f'PSF training sky ({inner}–{outer} FWHM): {len(selected)} cutouts retained, '
+               f'{nonpositive} rejected for non-positive or invalid starting flux, '
+               f'{missing_sky} rejected for insufficient sky pixels.')
+    return selected
+
+
 # Build and return an empirical model and the positions and fluxes accepted by the fitter.
-def build(data, mask, candidates, fwhm, limit, *, datamin=None, datamax=None, options=DEFAULTS.psf):
+def build(data, mask, candidates, fwhm, limit, *, datamin=None, datamax=None, options=DEFAULTS.psf,
+          scores=None, sky_mask=None, report=None):
     # Refuse cutouts at the edges or with invalid pixels at the center.
-    radius = int(np.ceil(options.stamp_fwhm * fwhm + options.stamp_padding_px))
+    radius = stamp_radius(fwhm, options)
     candidates = np.asarray(candidates, dtype=float)
     xy = np.rint(candidates).astype(int)
     ny, nx = data.shape
@@ -56,11 +104,24 @@ def build(data, mask, candidates, fwhm, limit, *, datamin=None, datamax=None, op
             x, y = xy[index]
             usable[index] = not outside[y-radius:y+radius+1, x-radius:x+radius+1].any()
     xy, candidates = xy[usable], candidates[usable]
-    rank = np.argsort(data[xy[:, 1], xy[:, 0]])[::-1]
-    seeds = candidates[rank[:limit]]
-    if len(seeds) < 3:
+    # Apply the integrated score after pixel checks. Preserve peak order for direct legacy callers.
+    if scores is None:
+        rank = np.argsort(data[xy[:, 1], xy[:, 0]])[::-1]
+    else:
+        rank = np.argsort(-np.asarray(scores)[inside][usable], kind='stable')
+    if min(len(rank), limit) < 3:
         raise PhotometryError('Fewer than three candidate stars can supply a PSF cutout')
-    stars = extract_stars(NDData(data, mask=mask), Table(seeds, names=('x', 'y')), size=_box(radius))
+    selected = _training_stamps(data, mask, candidates[rank], fwhm, radius, limit, sky_mask, report)
+    if len(selected) < 3:
+        raise PhotometryError('Fewer than three PSF cutouts have measurable sky and positive starting flux')
+    # Match the tested builder order after the stellar sample has been fixed.
+    if scores is not None:
+        x, y = np.rint([seed for seed, _ in selected]).astype(int).T
+        selected = [selected[i] for i in np.argsort(data[y, x])[::-1]]
+    seeds = np.asarray([seed for seed, _ in selected])
+    for label, (_, star) in enumerate(selected, start=1):
+        star.id_label = label
+    stars = EPSFStars([star for _, star in selected])
     # Oversampling needs stars in each half-pixel phase along both axes.
     halves = np.floor(2 * (seeds % 1)).astype(int)
     phase_counts = np.bincount(halves[:, 0] + 2 * halves[:, 1], minlength=4)
@@ -116,47 +177,177 @@ def usable(table):
             & ((table['flags'] & (2 | 4 | 8 | 32)) == 0))
 
 
-# Estimate alternate centers in a masked cutout and keep the seed when the solution is implausible.
-def centers(data, mask, selected, fwhm, mode, *, cbox_px=DEFAULTS.centering.cbox_px,
-            cbox_fwhm=DEFAULTS.centering.cbox_fwhm):
+# Resolve a full width to an odd cutout. Keep the historical automatic box for other roles.
+def _centroid_radius(fwhm, cbox_px, cbox_fwhm):
+    if cbox_fwhm is not None:
+        return max(1, int(np.ceil((cbox_fwhm * fwhm - 1) / 2)))
+    if cbox_px == 'auto':
+        return max(2, int(np.ceil(fwhm)))
+    return cbox_px // 2
+
+
+# Use the excess above each marginal mean to avoid cancellation by negative sky residuals.
+def _target_com(cutout, mask):
+    valid = ~mask & np.isfinite(cutout)
+    if not valid.any():
+        raise ValueError('Empty target window')
+    values = np.where(valid, cutout, 0.).astype(float, copy=False)
+    coordinates = []
+    # Average only populated rows or columns and preserve their original pixel indices.
+    for axis in (0, 1):
+        count = valid.sum(axis=axis)
+        index = np.flatnonzero(count)
+        profile = values.sum(axis=axis)[index] / count[index]
+        # Unequal valid counts can produce roundoff-scale peaks on a uniform sky.
+        tolerance = 2 * max(cutout.shape) * np.finfo(float).eps * np.max(np.abs(profile))
+        if np.ptp(profile) <= tolerance:
+            raise ValueError('Flat target profile')
+        weights = np.maximum(profile - profile.mean(), 0.)
+        coordinates.append(np.average(index, weights=weights))
+    return np.array(coordinates)
+
+
+# Measure one masked centroid and convert the cutout coordinates to image pixels.
+def _centroid(data, mask, position, radius, centroid):
+    if not np.isfinite(position).all():
+        return None
+    x, y = np.rint(position).astype(int)
+    ny, nx = data.shape
+    if not (0 <= x < nx and 0 <= y < ny):
+        return None
+
+    # Clip at the detector edges and require enough usable pixels for a fit.
+    x0, y0 = max(0, x - radius), max(0, y - radius)
+    region = np.s_[y0:min(ny, y + radius + 1), x0:min(nx, x + radius + 1)]
+    if np.count_nonzero(~mask[region]) < 7:
+        return None
+    try:
+        candidate = centroid(data[region], mask=mask[region]) + [x0, y0]
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+    if np.isfinite(candidate).all() and (candidate >= 0).all() and (candidate <= [nx-1, ny-1]).all():
+        return candidate
+    return None
+
+
+# Preserve the single-step estimator for the archived comparison experiments.
+def centers(data, mask, selected, fwhm, mode, *, cbox_px='auto', cbox_fwhm=None):
     if mode in ('fixed', 'psf'):
         return selected
-    measured = selected.copy()
-    # Convert the configured full width to a radius, or derive it from the seeing.
-    if cbox_fwhm is not None:
-        # Select the smallest odd width covering the requested span, at least 3 pixels.
-        radius = max(1, int(np.ceil((cbox_fwhm * fwhm - 1) / 2)))
-    elif cbox_px == 'auto':
-        radius = max(2, int(np.ceil(fwhm)))
-    else:
-        radius = cbox_px // 2
-    limit = max(1., .45 * fwhm)
-    ny, nx = data.shape
+    radius = _centroid_radius(fwhm, cbox_px, cbox_fwhm)
     centroid = centroid_com if mode == 'com' else centroid_2dg
+    measured = selected.copy()
     for index, position in enumerate(selected):
-        if not np.isfinite(position).all():
-            continue
-        x, y = np.rint(position).astype(int)
-        if not (0 <= x < nx and 0 <= y < ny):
-            continue
-        x0, y0 = max(0, x - radius), max(0, y - radius)
-        region = np.s_[y0:min(ny, y + radius + 1), x0:min(nx, x + radius + 1)]
-        if np.count_nonzero(~mask[region]) < 7:
-            continue
-        try:
-            candidate = centroid(data[region], mask=mask[region]) + [x0, y0]
-        except (ValueError, np.linalg.LinAlgError):
-            continue
-        if (np.isfinite(candidate).all() and (candidate >= 0).all()
-                and (candidate <= [nx - 1, ny - 1]).all()
-                and np.linalg.norm(candidate - position) <= limit):
+        candidate = _centroid(data, mask, position, radius, centroid)
+        if candidate is not None and np.linalg.norm(candidate - position) <= max(1., .45 * fwhm):
             measured[index] = candidate
     return measured
 
 
+# Resolve a role-specific box. Listed sources always use the default 1.5 FWHM width.
+def target_center(data, mask, seed, fwhm, options, role='target'):
+    mode = getattr(options, role, 'com')
+    if mode in ('fixed', 'psf'):
+        return seed, 0, mode
+    pixels = getattr(options, f'{role}_cbox_px', None)
+    width = getattr(options, f'{role}_cbox_fwhm', 1.5)
+    radius = _centroid_radius(fwhm, pixels, width if pixels is None else None)
+
+    # Reject off-window extrapolations and distinguish exhausted iterations from invalid data.
+    centroid = _target_com if mode == 'com' else centroid_2dg
+    position = seed
+    windows = {}
+    estimates = []
+    for step in range(1, options.max_iters + 1):
+        origin = np.rint(position)
+        candidate = _centroid(data, mask, position, radius, centroid)
+        if candidate is None or np.any(np.abs(candidate - origin) > radius + .5):
+            return seed, step, 'invalid'
+        # A repeated integer window recovers the same centroid. Average a compact
+        # cycle across a pixel boundary only if every estimate agrees within half a pixel.
+        windows[tuple(origin)] = len(estimates)
+        estimates.append(candidate)
+        next_window = tuple(np.rint(candidate))
+        if next_window in windows:
+            cycle = estimates[windows[next_window]:]
+            if np.all(np.ptp(cycle, axis=0) <= .5):
+                return np.mean(cycle, axis=0), step, 'converged'
+            return seed, step, 'unconverged'
+        position = candidate
+    return seed, step, 'unconverged'
+
+
+# Fit one common residual sky and all stellar components on the union of the fit windows.
+def _local_group(data, mask, error, model, seeds, radius, limit, background, fixed=None):
+    # Keep each independent pixel once, including at the edges of overlapping boxes.
+    ny, nx = data.shape
+    windows = []
+    for x, y in np.rint(seeds).astype(int):
+        yy, xx = np.mgrid[max(0, y-radius):min(ny, y+radius+1), max(0, x-radius):min(nx, x+radius+1)]
+        windows.append((yy*nx + xx).ravel())
+    y, x = np.divmod(np.unique(np.concatenate(windows)), nx)
+    good = ~mask[y, x] & np.isfinite(data[y, x]) & np.isfinite(error[y, x]) & (error[y, x] > 0)
+    x, y = x[good], y[good]
+    sigma = error[y, x]
+    obs = data[y, x] / sigma
+
+    # Center slope coordinates on the group to avoid conditioning on detector coordinates.
+    sky = [] if background == 'map' else [np.ones(len(x))]
+    if background == 'plane':
+        sky.extend([x - seeds[:, 0].mean(), y - seeds[:, 1].mean()])
+    n = len(seeds)
+    # Include only movable coordinates in the Jacobian and its covariance.
+    movable = np.ones(n, bool) if fixed is None else ~fixed
+    offset = 2 * int(movable.sum()) if limit else 0
+    if len(x) < len(sky) + n + offset:
+        raise np.linalg.LinAlgError('Insufficient pixels')
+
+    # Use the same unit-flux model for each star, preserving any fixed shape parameters.
+    def design(positions):
+        stars = [model.evaluate(x, y, 1., u, v, *model.parameters[3:]) for u, v in positions]
+        return np.column_stack(stars + sky) / sigma[:, None]
+
+    # Solve the linear coefficients exactly for fixed centers and initialize the free fit.
+    jac = design(seeds)
+    coeff = np.linalg.lstsq(jac, obs, rcond=None)[0]
+    positions = seeds
+    flags = np.zeros(n, dtype=int)
+    if offset:
+        # Keep forced companions in every evaluation of the same blended model.
+        def unpack(params):
+            points = seeds.copy()
+            points[movable] = params[:offset].reshape(-1, 2)
+            return points
+
+        # Fit positions and linear terms together, constraining only the positions.
+        def residual(params):
+            return design(unpack(params)) @ params[offset:] - obs
+
+        start = np.r_[seeds[movable].ravel(), coeff]
+        bounds = np.r_[np.full(offset, limit), np.full(len(coeff), np.inf)]
+        fit = least_squares(residual, start, bounds=(start-bounds, start+bounds), x_scale='jac')
+        positions = unpack(fit.x)
+        coeff = fit.x[offset:]
+        jac = fit.jac
+        flags[movable] = 32 * np.any(fit.active_mask[:offset].reshape(-1, 2), axis=1)
+        if not fit.success:
+            flags |= 8
+
+    # The input sigma is absolute. Include sky, neighbor and position covariance without rescaling.
+    if np.linalg.matrix_rank(jac) < jac.shape[1]:
+        raise np.linalg.LinAlgError('Degenerate PSF and sky fit')
+    inverse = np.linalg.pinv(jac)
+    errors = np.linalg.norm(inverse[offset:offset+n], axis=1)
+    flags[coeff[:n] <= 0] |= 4
+    flags[(positions < 0).any(axis=1) | (positions > [nx-1, ny-1]).any(axis=1)] |= 2
+    return zip(positions, coeff[:n], errors, flags)
+
+
 # Fit requested positions together with nearby detections using one shared sky model.
 def fit(data, mask, error, model, selected, fwhm, neighbors=None, *,
-        options=DEFAULTS.psf, isolation=DEFAULTS.isolation, fixed_center=False):
+        options=DEFAULTS.psf, isolation=DEFAULTS.isolation, fixed_center=False, background='map'):
+    if background not in ('map', 'constant', 'plane'):
+        raise PhotometryError(f'Unsupported PSF background: {background}')
     # Keep requested IDs first and only include neighbors of a requested fit.
     selected = np.asarray(selected, float).reshape(-1, 2)
     if not len(selected):
@@ -196,21 +387,42 @@ def fit(data, mask, error, model, selected, fwhm, neighbors=None, *,
     needed = np.isin(identifiers, identifiers[ids < len(selected)])
     active = ~oversized & needed
     result = empty_fits()
-    if active.any():
+    # Map per-source constraints through coverage filtering and grouping. Neighbors
+    # follow the group unless all requested positions in it are fixed.
+    requested = ids < len(selected)
+    fixed = np.zeros(len(ids), bool)
+    fixed[requested] = np.broadcast_to(fixed_center, (len(selected),))[ids[requested]]
+    free_groups = np.unique(identifiers[requested & ~fixed])
+    fixed_groups = np.unique(identifiers[requested & fixed])
+    fixed[~requested] = ~np.isin(identifiers[~requested], free_groups)
+    # Solve forced and mixed groups jointly even on a map, with no added sky term.
+    local = active if background != 'map' else active & np.isin(identifiers, fixed_groups)
+    if local.any():
+        for group in np.unique(identifiers[local]):
+            rows = np.flatnonzero(identifiers == group)
+            try:
+                fits = _local_group(data, mask, error, model, seeds[rows], radius,
+                                    max(1., .45 * fwhm), background, fixed[rows])
+            except np.linalg.LinAlgError:
+                fits = [
+                    (point, np.nan, np.nan, 8) for point in seeds[rows]]
+            for index, (point, flux, uncertainty, flag) in zip(ids[rows], fits):
+                if index < len(selected):
+                    result.add_row((index + 1, *point, flux, uncertainty, flag))
+    # Keep the Photutils map workflow for groups with all positions free.
+    subset = active & ~local
+    if subset.any():
         # Photutils 2.0.2 joins on contiguous IDs. Restore the caller's IDs after fitting.
-        original_ids = ids[active] + 1
-        init = Table([np.arange(1, len(original_ids) + 1), seeds[active, 0], seeds[active, 1],
-                      identifiers[active]], names=('id', 'x_init', 'y_init', 'group_id'))
+        original_ids = ids[subset] + 1
+        init = Table([np.arange(1, len(original_ids) + 1), seeds[subset, 0], seeds[subset, 1],
+                      identifiers[subset]], names=('id', 'x_init', 'y_init', 'group_id'))
         # Estimate the starting flux in a circular aperture before fitting the model to the pixels.
-        fit_model = model
-        if fixed_center:
-            fit_model = model.copy()
-            fit_model.x_0.fixed = fit_model.y_0.fixed = True
-        photometry = PSFPhotometry(fit_model, fit_size, xy_bounds=max(1., .45 * fwhm),
+        photometry = PSFPhotometry(model, fit_size, xy_bounds=max(1., .45 * fwhm),
                                    aperture_radius=options.flux_aperture_fwhm * fwhm)
-        result = photometry(data, mask=mask, error=error, init_params=init)[result.colnames]
-        result['id'] = original_ids[np.asarray(result['id'], dtype=int) - 1]
-        result = result[np.asarray(result['id']) <= len(selected)]
+        batch = photometry(data, mask=mask, error=error, init_params=init)[result.colnames]
+        batch['id'] = original_ids[np.asarray(batch['id'], dtype=int) - 1]
+        result = vstack([result, batch[np.asarray(batch['id']) <= len(selected)]], metadata_conflicts='silent')
+    result.sort('id')
     rejected = empty_fits()
     for id_ in ids[oversized & (ids < len(selected))]:
         rejected.add_row((id_ + 1, np.nan, np.nan, np.nan, np.nan, 64))
@@ -273,7 +485,7 @@ def read_model(path, fwhm=None):
 
 # Refine an initial PSF after searching the residual and cleaning its training neighborhoods.
 def refine(data, mask, error, initial, stars, detections, fwhm, *, deblend=True, report=None,
-           datamin=None, datamax=None, settings=DEFAULTS, elongation=None):
+           datamin=None, datamax=None, settings=DEFAULTS, elongation=None, pool=None, sky_mask=None):
     # Search close to training stars and jointly remove their detected neighbors.
     radius = 4 * fwhm + 2
     near = cKDTree(stars).query(detections)[0] < radius
@@ -302,6 +514,19 @@ def refine(data, mask, error, initial, stars, detections, fwhm, *, deblend=True,
     far_from_training = cKDTree(stars).query(other)[0] >= radius
     isolated = nearest_neighbor_distance(extras)[candidate_ids] > settings.isolation.training_fwhm * fwhm
     candidates = np.vstack((stars, other[far_from_training & isolated]))
+    # Match residual additions to independently screened original-image candidates.
+    scores = None
+    if pool is not None:
+        distance, index = cKDTree(positions(pool)).query(candidates)
+        # The builder accepts initial centroid shifts up to 0.55 FWHM. Give those stars priority.
+        if np.any(distance[:len(stars)] > .55*fwhm):
+            raise PhotometryError('An initial PSF star lost its original segment association')
+        eligible = np.flatnonzero(distance < .5*fwhm)
+        eligible = np.r_[np.arange(len(stars)), eligible[eligible >= len(stars)]]
+        _, first = np.unique(index[eligible], return_index=True)
+        keep = eligible[np.sort(first)]
+        candidates = candidates[keep]
+        scores = pool['score'][index[keep]]
     distance, _ = cKDTree(stars).query(all_positions)
     clean_fit = fit(data, mask, error, initial, all_positions[distance < radius], fwhm, **fit_options)
     clean_usable = clean_fit[usable(clean_fit)]
@@ -312,9 +537,11 @@ def refine(data, mask, error, initial, stars, detections, fwhm, *, deblend=True,
     if report is not None:
         report(f'PSF refinement: {len(extra)} residual detections; {len(neighbors)} fitted neighbors '
                f'removed; {len(candidates)} candidates for at most {settings.psf.refined_max_stars} PSF cutouts. '
-               f'New stars require {quantity(elongation.minimum)} <= major/minor < {quantity(elongation.maximum)}.')
+               + (f'New stars require {quantity(elongation.minimum)} <= major/minor < {quantity(elongation.maximum)}.'
+                  if np.isfinite(elongation.maximum) else 'New stars require stellar locus membership.'))
     return (*build(cleaned, mask, candidates, fwhm, settings.psf.refined_max_stars,
-                   datamin=datamin, datamax=datamax, options=settings.psf), residual, cleaned)
+                   datamin=datamin, datamax=datamax, options=settings.psf, scores=scores,
+                   sky_mask=sky_mask, report=report), residual, cleaned)
 
 
 # Summarize actual PSF training intensities for each pass in sky-subtracted input units.

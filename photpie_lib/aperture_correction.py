@@ -63,8 +63,84 @@ def fit_growth(relative_flux):
     return inverse_beta, float(tail)
 
 
+# Fit the median surface brightness in non-overlapping radial bins, retaining negative samples.
+def _wing_fit(profiles, edges, norm):
+    # Reject profiles with no measurable outer signal instead of forcing a positive tail.
+    if len(profiles) < 3:
+        return np.nan, np.nan, 'too few profiles'
+    profile = np.median(profiles, axis=0)
+    outer = (edges[:-1] >= 2.) & (edges[1:] <= 3.)
+    if np.median(profile[outer]) <= 0 or profile[0] <= 0:
+        return np.nan, np.nan, 'nonpositive wings'
+
+    # Fit a free amplitude with the measured FWHM fixed, integrating over each ring.
+    area = np.pi * np.diff(edges**2)
+
+    # Compare surface brightness in units of core flux per squared FWHM.
+    def residual(parameters):
+        amplitude, inverse_beta = parameters
+        return amplitude * np.diff(encircled_energy(edges, inverse_beta)) / area - profile
+
+    # Scale the robust loss to the observed profile, independent of image units.
+    fit = least_squares(residual, [1., .3], bounds=([0., 0.], [np.inf, .98]),
+                        loss='soft_l1', f_scale=.1 * profile[0], gtol=1e-12)
+    amplitude, inverse_beta = fit.x
+    if not fit.success or np.any(fit.active_mask) or not 0 < inverse_beta < .98:
+        return np.nan, np.nan, 'fit at limit'
+
+    # The empirical core already contains one unit of flux inside the normalization radius.
+    inner, outer = encircled_energy([norm, REFERENCE_RADIUS], inverse_beta)
+    correction = -2.5 * np.log10(1. + amplitude * (outer - inner))
+    return float(correction), float(1. / inverse_beta), 'ok'
+
+
+# Sample larger cutouts of the PSF stars using the same sky and core flux as the growth curve.
+def _wing_diagnostic(data, mask, labels, measured, fwhm, norm, growth):
+    # Limit the transition to the measured radial range and require complete radial coverage.
+    edges = np.linspace(1.5, GROWTH_RADII[-1], 15)
+    profiles = []
+    half = int(np.ceil(edges[-1] * fwhm))
+    if edges[0] <= norm <= edges[-1]:
+        for row in measured:
+            x, y, flux = row['x'], row['y'], row['flux']
+            i, j = round(x), round(y)
+            if not np.isfinite(flux) or flux <= 0 or i-half < 0 or j-half < 0:
+                continue
+            if i+half >= data.shape[1] or j+half >= data.shape[0]:
+                continue
+
+            # Exclude neighboring segments even when the PSF refinement removed their cores.
+            box = np.s_[j-half:j+half+1, i-half:i+half+1]
+            yy, xx = np.ogrid[j-half:j+half+1, i-half:i+half+1]
+            radius = np.hypot(xx-x, yy-y) / fwhm
+            good = ~mask[box] & np.isfinite(data[box])
+            if labels is not None:
+                good &= (labels[box] == 0) | (labels[box] == labels[j, i])
+            values = (data[box] - row['sky']) * fwhm**2 / flux
+
+            # Take the median within each ring to suppress residual companion light.
+            profile = []
+            for lo, hi in zip(edges[:-1], edges[1:]):
+                ring = (radius >= lo) & (radius < hi)
+                pixels = values[ring & good]
+                if len(pixels) < max(3, .5 * ring.sum()):
+                    break
+                profile.append(np.median(pixels))
+            else:
+                profiles.append(profile)
+
+    # Keep both estimators separate from the fitted zeropoints.
+    wing, beta, status = _wing_fit(profiles, edges, norm)
+    if not edges[0] <= norm <= edges[-1]:
+        status = 'normalization outside wing range'
+    return dict(growth_correction_mag=float(growth), psf_wing_correction_mag=wing,
+                delta_c_mag=wing - float(growth), wing_stars=len(profiles),
+                wing_beta=beta, wing_status=status)
+
+
 # Map each measured stellar aperture to the extrapolated 10 FWHM reference.
-def derive(data, mask, variance, xy, radii, fwhm, *, sky_mask=None, options=DEFAULTS.aperture):
+def derive(data, mask, variance, xy, radii, fwhm, *, sky_mask=None, labels=None,
+           norm_radius=None, options=DEFAULTS.aperture):
     # Reuse the science aperture routine and leave the sky annulus outside all apertures.
     growth_radii = GROWTH_RADII * fwhm
     apertures = np.unique([*radii, *growth_radii])
@@ -94,4 +170,11 @@ def derive(data, mask, variance, xy, radii, fwhm, *, sky_mask=None, options=DEFA
     table = Table(rows=rows, names=('method', 'radius_px', 'reference_px', 'correction', 'scatter', 'n_stars'))
     table.meta.update({'growth_outer_radius_px': float(growth_radii[-1]),
                        'growth_inverse_beta': inverse_beta, 'growth_flux_multiplier': tail})
+    # Reuse the exact core aperture and local sky for the PSF wing diagnostic.
+    if norm_radius is not None:
+        core = measured[measured['radius_px'] == norm_radius]
+        growth = table['correction'][list(radii).index(norm_radius)] if norm_radius in radii else np.nan
+        if norm_radius == reference_px:
+            growth = 0.
+        table.meta.update(_wing_diagnostic(data, mask, labels, core, fwhm, norm_radius / fwhm, growth))
     return table, annulus

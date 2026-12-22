@@ -13,7 +13,7 @@ from astropy.visualization import AsinhStretch, ImageNormalize, ZScaleInterval
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from . import calibration, upper_limits
+from . import calibration, selection, upper_limits
 from .reporting import quantity
 
 
@@ -51,7 +51,7 @@ def _target_cutouts(axes, frame, after, residual, sky, xy, fwhm, subtracted):
     norm = _stretch(original)
     extent = (x0 - .5, x1 - .5, y0 - .5, y1 - .5)
 
-    # Mark the supplied target position and retain the same axes in all three panels.
+    # Mark the measured target position and retain the same axes in all three panels.
     titles = ('Before subtraction', 'After requested subtractions', 'After target subtraction')
     for axis, title, pixels in zip(axes, titles, (original, cleaned, final)):
         axis.imshow(pixels, origin='lower', cmap='gray_r', norm=norm, extent=extent, interpolation='nearest')
@@ -225,3 +225,44 @@ def open_viewer(path, report):
                          start_new_session=True)
     except OSError as error:
         report(f'WARNING: Could not open {name}: {error}')
+
+
+# Plot the measured candidates and identify the stars in the adopted PSF.
+def plot_selection(output, analysis, name):
+    from scipy.spatial import cKDTree
+    from .sources import positions
+
+    # Associate the final fitted positions with their original measurements.
+    table = analysis.candidates
+    distance, index = cKDTree(positions(table)).query(analysis.stars)
+    adopted = np.zeros(len(table), bool)
+    adopted[index[distance < analysis.fwhm]] = True
+    fig = Figure(figsize=(11, 8), layout='constrained')
+    FigureCanvasAgg(fig)
+    fig.suptitle(name + '   |   PSF star selection')
+    axes = fig.subplots(2, 2).flat
+    labels = {'segment_mag': 'Instrumental segment magnitude', 'width': 'FWHM (px)',
+              'elongation': 'Major / minor axis', 'snr': 'Integrated S/N', 'distance': 'Locus distance'}
+    panels = [('segment_mag', 'width'), ('segment_mag', 'elongation'),
+              ('elongation', 'width'), ('snr', 'distance')]
+    groups = [(np.ones(len(table), bool), 'Measured', '#b7bdc6', 'o', 11),
+              (table['selected'], 'Selected', '#3065b7', '.', 17),
+              (table['eligible'], 'Isolated', '#129570', '+', 32),
+              (adopted, 'PSF', '#cf4d16', 'o', 62)]
+
+    # Hollow circles preserve the underlying markers shared between stages.
+    for ax, (x, y) in zip(axes, panels):
+        for take, label, color, marker, size in groups:
+            style = dict(facecolors='none', edgecolors=color) if label == 'PSF' else dict(color=color)
+            ax.scatter(table[x][take], table[y][take], marker=marker, s=size, linewidths=1,
+                       label=f'{label} ({sum(take)})', **style)
+        ax.set(xlabel=labels[x], ylabel=labels[y])
+        ax.grid(alpha=.15)
+        if x == 'snr':
+            ax.set_xscale('log')
+            ax.set_yscale('symlog', linthresh=selection.MAX_DISTANCE)
+            ax.axhline(selection.MAX_DISTANCE, color='0.5', ls=':', lw=.8)
+        if y == 'width':
+            ax.axhline(analysis.fwhm, color='0.4', ls='--', lw=.8)
+    axes[0].legend(fontsize=8, ncol=2)
+    fig.savefig(output, dpi=150)

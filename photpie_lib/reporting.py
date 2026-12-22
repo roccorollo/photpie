@@ -38,7 +38,10 @@ SUMMARY_ERRORS = {'fwhm_px': 'fwhm_scatter_px', 'fwhm_scatter_px': 'fwhm_scatter
                   'fitted_zp': 'fitted_zp_err', 'fitted_zp_err': 'fitted_zp_err',
                   'aperture_fitted_zp': 'aperture_fitted_zp_err', 'aperture_fitted_zp_err': 'aperture_fitted_zp_err',
                   'aperture_minus_psf_zp': 'aperture_minus_psf_zp_err',
-                  'aperture_minus_psf_zp_err': 'aperture_minus_psf_zp_err'}
+                  'aperture_minus_psf_zp_err': 'aperture_minus_psf_zp_err',
+                  'psf_zp_10fwhm': 'fitted_zp_err',
+                  'aperture_minus_psf_zp_10fwhm': 'aperture_minus_psf_zp_10fwhm_err',
+                  'aperture_minus_psf_zp_10fwhm_err': 'aperture_minus_psf_zp_10fwhm_err'}
 
 # Pair the displayed flux and the magnitude variants with their measurement errors.
 TARGET_ERRORS = {'flux': 'flux_err', 'flux_err': 'flux_err', 'mag_input': 'mag_err', 'mag_err': 'mag_err',

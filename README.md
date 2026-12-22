@@ -1,6 +1,6 @@
 # photpie
 
-**Version 4.2.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.3.0** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -88,8 +88,11 @@ comments. Requested subtraction adds the associated tables and
 `upper_limits.ecsv`, `aperture_corrections.ecsv`, PSF training products, and
 diagnostic FITS images.
 
-Use `-p/--plot` for `diagnostic.png` or `-g/--graphics` to also open it in
-the system viewer. The three 5 × 5 FWHM cutouts show the original field,
+Use `-p/--plot` for `diagnostic.png` and `selection.png`. With `-g/--graphics`
+the system viewer also opens `diagnostic.png`. The selection plot shows
+width and elongation versus instrumental segment magnitude, width versus
+elongation and locus distance versus integrated S/N. Circles identify the
+adopted PSF stars. The three 5 × 5 FWHM cutouts show the original field,
 the image after the requested subtractions, and the residual after
 subtracting the fitted target PSF. The full-field panels mark the seeing
 stars and standards used by each zeropoint fit. The right column shows the
@@ -120,17 +123,48 @@ starting and fitted aperture zeropoints, with the aperture correction when avail
   local pixel uncertainty.
 - The PSF zeropoint fits raw PSF magnitudes. The aperture zeropoint uses
   standards measured at 2 FWHM and corrected to 10 FWHM. Both fits combine
-  catalog and measurement errors. The comparison warns when the difference
-  exceeds twice its propagated uncertainty (2σ), including shared catalog errors.
+  catalog and measurement errors. The 2σ warning compares both scales at
+  10 FWHM. For a stellar growth correction `C = m(10 FWHM) − m(PSFNORM)`,
+  the comparison uses `ZP_PSF,10 = fitted_zp − C`. The aperture fit already
+  uses corrected magnitudes. Use the original `fitted_zp` for injection.
+- The summary retains the raw difference and adds `psf_zp_10fwhm`,
+  `aperture_minus_psf_zp_10fwhm` and its formal error. This error accounts
+  for shared catalog errors. The common growth correction cancels for
+  matching radii. For different radii the growth curve is treated as fixed.
   Image-measurement covariance is unavailable.
+- New calibration tables save the PSF correction. For older tables keep
+  the matching `psf.fits` and, for custom radii, `aperture_corrections.ecsv`
+  alongside the table. If the required correction is unavailable, the
+  comparison is skipped. Custom PSF radii beyond 5 FWHM require an existing
+  aperture at that radius, except at 10 FWHM where the correction is zero.
+- Both PSF passes default to native sampling (`[psf].oversampling = 1`).
+  The generated template shows this setting with `photpie --config full`.
+  Set `oversampling = 2` for two samples per pixel on each axis or
+  `oversampling = "auto"` to choose separately for each pass. Auto uses 2×
+  when each of the four subpixel quadrants contains at least two training
+  centers and 1× otherwise.
 - The empirical PSF uses square training and rendering stamps of half-width
   `ceil(2 × FWHM + 1)` pixels. The fit half-width is 3 pixels for FWHM up
-  to 3 pixels and `ceil(0.9 × FWHM)` otherwise. The fit starts from the flux
-  inside a circular aperture of radius 2 FWHM. The PSF is constant across the field.
+  to 3 pixels and `ceil(0.9 × FWHM)` otherwise. The PSF is constant across the field.
+- In both training passes, each stamp has its residual sky subtracted using
+  the sigma-clipped median in a 5–7 FWHM annulus with bad pixels and detected
+  sources masked. The next ranked candidate can replace a stamp with fewer
+  than 20 clean sky pixels or a non-positive starting flux.
+- Under `[psf]`, `background_target`, `background_contaminant` and
+  `background_subtract_list` default to `"constant"`. Calibration uses
+  `background_standards = "map"`. Use `"map"` for all four to reproduce
+  the previous fits on the sky-subtracted image.
+- `"constant"` fits a residual offset and `"plane"` also fits two slopes.
+  Each group shares one sky model over its combined pixels. Only fitted
+  stars are subtracted. Flux errors include the fitted sky covariance,
+  assuming independent pixel errors. Extended light can be absorbed into
+  the sky. Check sensitivity to `fit_half_width_fwhm` in crowded fields.
+  A center at its displacement limit (flag 32) prevents subtraction.
 - Both PSF training passes normalize the model to unit flux inside a circular
   radius of `[psf].normalization_fwhm` × FWHM (default 2). The aperture must
   fit within the stamp half-width. The separate `flux_aperture_fwhm` sets
-  only the starting flux for the fit. `PSFNORM` records the normalization
+  the starting aperture for `"map"`. Local fits initialize flux and sky
+  by weighted linear regression. `PSFNORM` records the normalization
   radius in image pixels in the PSF FITS header. The integral is defined on
   the model grid with oversampling accounted for. Pixel sampling and masking
   can change the aperture sum measured on an injected image.
@@ -159,6 +193,24 @@ E(r) = 1 - [1 + (r/α)²]^(1−β)
 The extrapolation multiplier is `E(10 FWHM)/E(5 FWHM)`. [Moffat profile
 reference](https://articles.adsabs.harvard.edu/pdf/2001MNRAS.328..977T#page=2)
 
+### PSF wing diagnostic
+
+Photpie compares two corrections from the PSF normalization radius (default
+2 FWHM) to 10 FWHM. `C_growth` uses the growth curve above. For `C_PSF`,
+Photpie measures the PSF stars in 0.25-FWHM rings from 1.5 to 5 FWHM on
+the training image, masking other segments and reusing each star's local
+sky and core flux. A Moffat fit to the median surface brightness fixes
+the measured FWHM and varies amplitude A and β. With unit core flux,
+`C_PSF = −2.5 log10(1 + A [E(10) − E(r_norm)])` in FWHM units.
+
+`delta_c_mag = psf_wing_correction_mag − growth_correction_mag` is saved
+in the calibration metadata and run summary. Positive values mean the
+wing model adds less flux than the growth curve. The methods share stars
+and sky estimates. This diagnostic has no independent uncertainty and
+does not change photometry or zeropoint warnings. Check `wing_status`
+and `wing_stars` for failures, including fewer than three usable profiles,
+nonpositive wing signal or normalization outside 1.5–5 FWHM.
+
 ## Configure a run
 
 ```sh
@@ -179,14 +231,51 @@ the target. With two pairs, put the contaminant first.
 | --- | --- |
 | `[seeing]` | Elongation cutoff or `"auto"`, detection and peak thresholds in sky RMS, minimum segmented area and accepted star count, and isolation in units of each star's width. CLI `-e/--elongation` overrides the file. |
 | `[detection]` | Detection threshold in filtered-image RMS and minimum area in pixels for the science and residual images. |
-| `[isolation]` | Neighbor distance for fixed-FWHM PSF seeds and new refinement stars, and minimum local peak S/N for neighbors used in fits and calibration. |
+| `[isolation]` | PSF training neighbor weight, minimum spacing for fixed-FWHM seeds and new refinement stars, and minimum peak S/N for neighbors. |
 | `[psf]` | Training-stamp pixel limits above the sky (`datamin` and `datamax`), cutout and fit widths, normalization and starting-flux apertures, sampling, iterations, and training star counts. |
-| `[centering]` | Position method for the target, standards, contaminant, and subtraction list, plus the centroid box width. |
+| `[centering]` | Target and contaminant methods and box widths, shared refinement and displacement limits. |
 | `[aperture]` | Science radii in FWHM units, arcsec, and pixels, plus calibration and depth radii and the sky annulus in FWHM units. To replace the default science radii, set unused radius lists to `[]`. An explicit inner sky radius must be outside every measured aperture, including the growth curve through 5 FWHM. |
 | `[calibration]` | Sky match tolerance, detection shape and minimum width, PSF and aperture isolation, optional catalog magnitude and error cuts, and clipping threshold. |
 
-Both PSF training passes use the fixed elongation cutoff or the interval
-learned by `elongation = "auto"`.
+### PSF star selection
+
+The default `elongation = 1.3` retains the fixed major/minor limit on
+segmentation and Gaussian profiles. To learn the stellar locus, set
+`elongation = "auto"` in `[seeing]` or use `-e auto`. Photpie fits isolated
+Gaussian profiles with integrated segment S/N > 20. In groups of roughly
+40–79 stars sorted by magnitude, it estimates the mode of log FWHM and
+measures robust width and axis-ratio dispersions near that mode. With
+fewer than 80 profiles it uses one group. Auto requires
+`D = sqrt(z_width² + z_ratio²) < 2.5` relative to the local medians,
+without a fixed axis-ratio ceiling. Compact galaxies can pass these cuts.
+Calibration standards retain their separate shape limit.
+
+`-f` fixes the geometry. With a numeric elongation limit, supplied-width
+runs use detection moments for ranking. With auto, they still fit profiles
+for shape selection and require at least three. Both training passes require
+integrated S/N > 20 (segment flux divided by the square root of the summed
+pixel variances) and a positive detection within 0.5 FWHM. Significant
+neighbors within 4 FWHM contribute their positive segment flux ratios times
+`(3/max(1, separation_in_FWHM))³` by default. Set `weight = "moffat"` in
+`[isolation]` to integrate a circular Moffat with β = 2.5 over the square
+training stamp. This option appears in the full TOML template. The same
+neighbor search and threshold of 0.01 apply to both weights. The index
+estimates contamination from detected neighbors. Refinement checks
+new residual candidates against the original screened list. Each
+pass uses up to 25 stars by default.
+Older files with an explicit `refined_max_stars` override that default.
+
+```toml
+[psf]
+ranking = "SN"  # Alternatives are "R" and "E"
+l_snr = 50.0    # Only affects R and E
+```
+
+SN ranks by integrated S/N. For more weight on similar profiles, try E
+with `l_snr` of 50 or 100. For `W = min(S/N, l_snr)`, R uses `W/(1+D²)`
+and E uses `W exp(−D²/2)`. Any positive finite cap is accepted. At or
+below 20, both order solely by increasing D. Peak and saturation checks
+remain active independently of ranking.
 
 `[psf].datamax` defaults to `"20%"`. A quoted percentage from `"0%"` to
 `"100%"` caps PSF training pixels above the sky at that fraction of the
@@ -195,18 +284,53 @@ requires positive saturation metadata or a positive override to take effect.
 Set a numeric `datamax` for an absolute PSF-only limit or use `"off"` to
 disable it.
 
-Centering methods are `"psf"` for free PSF centering, `"fixed"` for input or
-detection positions, `"com"` for center of mass, and `"gaussian"` for a 2-D
-Gaussian centroid. The last two fix the PSF position at the measured centroid
-and fall back to the input or detection position when the centroid is unusable.
-The target and subtraction list default to `"com"`. Standards and the
-contaminant default to `"psf"`, and aperture standards use detection centers.
-For `"com"` and `"gaussian"`, `[centering].cbox_px` accepts the full width of
-the square centroid box as an odd integer of at least 3 pixels. The default
-`"auto"` uses `2 × max(2, ceil(FWHM in pixels)) + 1`. Image boundaries can
-clip the box. To scale the full width with seeing, leave `cbox_px = "auto"`
-and set `cbox_fwhm = 1.5` for 1.5 × FWHM. The width rounds up to an odd
-number of pixels, with a minimum of 3.
+### Centering
+
+```toml
+[centering]
+target = "com"
+contaminant = "com"
+
+# Additional defaults shown only by --config full
+target_cbox_fwhm = 1.5
+contaminant_cbox_fwhm = 1.5
+refine_psf = true
+max_distance_fwhm = 3.0
+```
+
+- Choose each method independently. `"fixed"` forces apertures and PSF
+  fitting at the supplied position, including contaminant subtraction.
+  Use it for nondetections. `"psf"` starts a free fit at the input position.
+- `"com"` uses the positive excess above the mean of each marginal profile,
+  following [IRAF centerpars](https://iraf.readthedocs.io/en/latest/tasks/noao/digiphot/daophot/centerpars.html).
+  `"gaussian"` uses a 2-D Gaussian. Both move the window until stable.
+  A repeating cycle is averaged only when its range is at most 0.5 pixel
+  per axis. Set `refine_psf = false` to keep the centroid during the fit.
+- Listed sources always use `"com"` with a 1.5 FWHM box. The radial guard,
+  refinement switch and warnings apply to them too. If listed positions
+  converge within one pixel of one another, moved entries return to their
+  input coordinates with a warning. Forced and free neighbors are fitted
+  together. Standards use a free
+  PSF fit and detection positions for apertures, independently of these settings.
+- If the centroid or a usable PSF refinement exceeds `max_distance_fwhm`
+  **radially from the input**, Photpie warns and fits the flux again at
+  the fixed input position. Only usable fits are subtracted. An invalid or
+  unconverged centroid also forces the input position. Inspect large shifts
+  before increasing the limit. Noise and nearby sources can attract a fit.
+
+The full template adds `target_cbox_px` and `contaminant_cbox_px`.
+Each overrides only its own full width in FWHM. Use an odd integer of at
+least 3 pixels. FWHM widths round up to odd pixels, minimum 3. The full
+template also exposes `max_iters = 10` and `maxshift_px = 1.0`. The latter
+triggers a warning only when the adopted shift exceeds it on either axis.
+
+Target and contaminant ECSV metadata record zero-based input, centroid,
+adopted shift and rejected position when applicable. Diagnostic cutouts
+follow the measured position. Local depth refers to the requested position.
+
+Older configurations may still specify shared widths or the previous
+automatic standard and list settings. Replace other standard or list
+centering choices. An explicit `contaminant = "psf"` keeps direct PSF fitting.
 
 Integer TOML settings including the HDU index accept whole values such as
 `3.0`. The PSF fit uses a separate half-width. At or below `fit_transition_px`,

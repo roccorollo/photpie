@@ -33,7 +33,7 @@ RUN_OPTIONS = {
 # Define the science defaults together with their accepted values and template comments.
 SCIENCE = {
     'seeing': {
-        'elongation': (1.3, 'elongation', 'Maximum major/minor axis ratio, or "auto".'),
+        'elongation': (1.3, 'elongation', 'Maximum major/minor ratio, or "auto" for the stellar locus without a fixed cap.'),
         'threshold_sigma': (3.0, 'positive', 'Segmentation threshold in sky RMS.'),
         'min_area': (9, 'integer', 'Minimum seeing segmentation area in pixels.'),
         'peak_sigma': (10.0, 'positive', 'Minimum stellar peak in sky RMS.'),
@@ -47,6 +47,7 @@ SCIENCE = {
     'isolation': {
         'training_fwhm': (2.7, 'positive', 'Minimum neighbor distance for fixed-FWHM seeds and new refinement stars.'),
         'neighbor_peak_sigma': (4.0, 'positive', 'Minimum local peak S/N to count a neighbor in fitting and calibration.'),
+        'weight': ('cubic', 'isolation_weight', 'PSF training neighbor weight. Use "cubic" or "moffat" (beta = 2.5).'),
     },
     'psf': {
         'datamin': (None, 'finite', 'Minimum allowed pixel value above the sky in training stamps.'),
@@ -55,25 +56,33 @@ SCIENCE = {
                     'Use a number, a quoted percentage of saturation from "0%" to "100%", or "off".'),
         'stamp_fwhm': (2.0, 'positive', 'Training and rendering half-width multiplier.'),
         'stamp_padding_px': (1.0, 'nonnegative', 'Added half-width before rounding up to whole pixels.'),
+        'background_target': ('constant', 'background', 'Residual sky for the target.'),
+        'background_contaminant': ('constant', 'background', 'Residual sky for the contaminant.'),
+        'background_standards': ('map', 'background', 'Residual sky for PSF calibration stars.'),
+        'background_subtract_list': ('constant', 'background', 'Residual sky for listed sources.'),
         'fit_half_width_fwhm': (0.9, 'positive', 'Fit half-width multiplier for seeing above the fit-width transition.'),
         'fit_half_width_px': (3, 'positive', 'Fit half-width in pixels at or below fit_transition_px. Rounded up.'),
         'fit_transition_px': (3.0, 'positive', 'FWHM in pixels where the fit width switches to seeing units.'),
         'normalization_fwhm': (2.0, 'positive', 'Radius enclosing unit PSF flux in FWHM. Must fit inside the stamp.'),
         'flux_aperture_fwhm': (2.0, 'positive', 'Starting-flux circular aperture radius.'),
         'max_iters': (5, 'integer', 'Maximum ePSF construction iterations.'),
-        'oversampling': ('auto', 'sampling', 'Pixels in the ePSF per image pixel, or "auto" (1 or 2).'),
+        'oversampling': (1, 'sampling', 'ePSF samples per image pixel per axis. Use 1, 2 or "auto".'),
         'initial_max_stars': (25, 'stars', 'Maximum cutouts for initial ePSF.'),
-        'refined_max_stars': (55, 'stars', 'Maximum cutouts for refined ePSF.'),
+        'ranking': ('SN', 'ranking', 'Rank by integrated S/N ("SN"), rational ("R") or exponential ("E") score.'),
+        'l_snr': (50., 'positive', 'S/N cap for R and E. Try E with 50 or 100. At 20 only morphology matters.'),
+        'refined_max_stars': (25, 'stars', 'Maximum cutouts for refined ePSF.'),
     },
     'centering': {
         'target': ('com', 'centering', 'Position for target flux fit and apertures.'),
-        'standards': ('psf', 'centering', 'Standard positions. Default uses detection centers for apertures.'),
-        'contaminant': ('psf', 'centering', 'Position for contaminant fitting and subtraction.'),
-        'subtract_list': ('com', 'centering', 'Positions for additional sources to subtract.'),
-        'cbox_px': ('auto', 'centering_box',
-                    'Full centroid box width in pixels for com and gaussian. Use "auto" or an odd integer >= 3.'),
-        'cbox_fwhm': (None, 'positive',
-                      'Full centroid width in FWHM. Leave cbox_px on "auto". Round up to odd pixels, minimum 3.'),
+        'contaminant': ('com', 'centering', 'Position for contaminant fitting and subtraction.'),
+        'target_cbox_fwhm': (1.5, 'positive', 'Full target centroid width in FWHM.'),
+        'contaminant_cbox_fwhm': (1.5, 'positive', 'Full contaminant centroid width in FWHM.'),
+        'refine_psf': (True, 'flag', 'Refine converged centroids during PSF fitting.'),
+        'max_distance_fwhm': (3.0, 'positive', 'Beyond this radial shift, warn and fit at the input position.'),
+        'target_cbox_px': (None, 'centering_box', 'Override target width in pixels (odd, at least 3).'),
+        'contaminant_cbox_px': (None, 'centering_box', 'Override contaminant width in pixels (odd, at least 3).'),
+        'maxshift_px': (1.0, 'nonnegative', 'Warn on larger shifts along either axis in pixels.'),
+        'max_iters': (10, 'integer', 'Maximum centroid steps with a moving box.'),
     },
     'aperture': {
         'radii_fwhm': ((1.0, 1.5, 2.0, 2.4, 2.8, 3.2, 3.6), 'radii', 'Science apertures in FWHM units.'),
@@ -100,8 +109,11 @@ SCIENCE = {
 
 # Omit these controls from the compact template while keeping them available in any input file.
 FULL_TEMPLATE_FIELDS = {
+    'centering': {'target_cbox_fwhm', 'contaminant_cbox_fwhm', 'refine_psf', 'max_distance_fwhm',
+                  'target_cbox_px', 'contaminant_cbox_px', 'max_iters', 'maxshift_px'},
     'seeing': {'peak_sigma', 'min_stars', 'min_area'},
-    'psf': {'refined_max_stars', 'stamp_fwhm', 'fit_half_width_px', 'fit_transition_px', 'max_iters'},
+    'isolation': {'weight'},
+    'psf': {'oversampling', 'refined_max_stars', 'stamp_fwhm', 'fit_half_width_px', 'fit_transition_px', 'max_iters'},
     'aperture': {'depth_fwhm', 'radii_px'},
     'calibration': {'min_width_px', 'psf_isolation_fwhm', 'aperture_isolation_fwhm'},
 }
@@ -126,18 +138,26 @@ def _whole(value):
 # Use strict type checks so boolean and nonfinite TOML values cannot become numeric settings.
 def _validate(value, rule):
     number = type(value) in (float, int) and isfinite(value)
+    if rule == 'flag':
+        return type(value) is bool
     if rule == 'finite':
         return number
     if rule == 'datamax':
         return number or value == 'off' or datamax_percentage(value) is not None
     if rule in ('integer', 'stars'):
         return type(value) is int and value >= (3 if rule == 'stars' else 1)
+    if rule == 'ranking':
+        return value in ('SN', 'R', 'E')
+    if rule == 'isolation_weight':
+        return value in ('cubic', 'moffat')
     if rule == 'sampling':
         return value == 'auto' or _validate(value, 'integer')
+    if rule == 'background':
+        return value in ('map', 'constant', 'plane')
     if rule == 'centering':
         return value in ('psf', 'fixed', 'com', 'gaussian')
     if rule == 'centering_box':
-        return value == 'auto' or (type(value) is int and value >= 3 and value % 2 == 1)
+        return type(value) is int and value >= 3 and value % 2 == 1
     if rule == 'elongation':
         return value == 'auto' or _validate(value, 'ratio')
     if rule == 'radii':
@@ -155,6 +175,17 @@ def settings(data=None):
         supplied = data.get(section, {})
         if not isinstance(supplied, dict):
             raise PhotometryError(f'[{section}] must be a TOML table')
+        # Accept the previous template's automatic settings and migrate shared widths.
+        if section == 'centering':
+            supplied = supplied.copy()
+            for key, default in [('standards', 'psf'), ('subtract_list', 'com'), ('cbox_px', 'auto')]:
+                if supplied.get(key) == default:
+                    del supplied[key]
+            for key in ('cbox_px', 'cbox_fwhm'):
+                if key in supplied:
+                    width = supplied.pop(key)
+                    for role in ('target', 'contaminant'):
+                        supplied.setdefault(f'{role}_{key}', width)
         # Normalize discrete inputs before validation without modifying the caller's table.
         values = {key: spec[0] for key, spec in fields.items()}
         for key, value in supplied.items():
@@ -174,9 +205,6 @@ def settings(data=None):
         low, high = (getattr(result[section], field) for field in (lower, upper))
         if low is not None and type(high) in (float, int) and low >= high:
             raise PhotometryError(f'{section}.{lower} must be less than {section}.{upper}')
-    centering = result['centering']
-    if centering.cbox_fwhm is not None and centering.cbox_px != 'auto':
-        raise PhotometryError('Leave centering.cbox_px on "auto" when using centering.cbox_fwhm')
     apertures = result['aperture']
     if not any((apertures.radii_fwhm, apertures.radii_arcsec, apertures.radii_px)):
         raise PhotometryError('Configure at least one science aperture radius')
@@ -251,11 +279,13 @@ def write_template(path=Path('photpie.toml'), *, full=False):
     for key, (_, example) in RUN_OPTIONS.items():
         lines.append(f'# {key} = {json.dumps(example)}')
     # Show examples for optional settings without enabling them.
-    examples = {'cbox_fwhm': 1.5, 'datamin': -100.0, 'annulus_inner_fwhm': 5.5,
+    examples = {'target_cbox_px': 9, 'contaminant_cbox_px': 9, 'datamin': -100.0, 'annulus_inner_fwhm': 5.5,
                 'min_area': 5, 'aperture_isolation_fwhm': 4.0, 'min_mag': 15.0,
                 'max_mag': 21.0, 'max_catalog_error': 0.1, 'match_arcsec': 1.0}
     for section, fields in SCIENCE.items():
         lines.extend(('', f'[{section}]'))
+        if section == 'psf':
+            lines.append('# Background: "map" alone, or add a fitted "constant" or "plane" per group.')
         if section == 'centering':
             lines.append('# Choose "psf", "fixed", "com" (center of mass), or "gaussian" (2-D fit).')
         for key, (default, _, description) in fields.items():
