@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 4.3.2
+
+- Estimate zeropoint errors, and the error of the aperture-PSF difference, from
+  the shifts caused by leaving out one standard at a time. Save the shifts and
+  the effective number of standards. Zeropoints are unchanged, but their errors
+  and some 2σ comparison warnings change.
+
 ## 4.3.1
 
 - Ignore zero, negative or nonnumeric FITS `SATURATE` cards with a warning

@@ -537,7 +537,8 @@ def run(args, *, report=print):
         report(f'Zeropoint: starting {quantity(args.zeropoint)}; fitted {measurement(zp, zp_error)} '
                f'(offset {quantity(zp - args.zeropoint, zp_error)} mag).')
         report(f'Calibration residual RMS: {quantity(standards.meta["residual_rms_mag"])} mag; '
-               f'reduced chi-squared: {quantity(standards.meta["reduced_chi2"])}.')
+               f'reduced chi-squared: {quantity(standards.meta["reduced_chi2"])}; '
+               f'effective standards: {quantity(standards.meta["effective_standards"])}.')
 
     # Fit the optional list and then the optional contaminant. Render only their own components.
     report('')
@@ -605,7 +606,8 @@ def run(args, *, report=print):
     values.update((name, meta[name]) for name in (
         'aperture_fitted_zp', 'aperture_fitted_zp_err', 'aperture_minus_psf_zp', 'aperture_minus_psf_zp_err',
         'psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm', 'aperture_minus_psf_zp_10fwhm_err',
-        'aperture_residual_rms_mag', 'aperture_reduced_chi2', 'paired_scatter_mag', 'paired_stars'))
+        'aperture_residual_rms_mag', 'aperture_reduced_chi2', 'paired_scatter_mag', 'paired_stars',
+        'effective_standards', 'aperture_effective_standards'))
     values.update(aperture_standards_used=int(standards['aperture_used'].sum()),
                   aperture_reference_px=meta['aperture_reference_px'],
                   growth_outer_radius_px=corrections.meta['growth_outer_radius_px'],

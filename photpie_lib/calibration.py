@@ -34,22 +34,6 @@ def _standard_errors(table, prefix):
     return np.hypot(table['mag_catalog_err'], table[f'{prefix}mag_input_err'])
 
 
-# Propagate both zeropoint errors and the known shared catalog uncertainty.
-def _difference_error(table, psf_error, aperture_error, common):
-    if psf_error is None or aperture_error is None:
-        return np.nan
-    # In a weighted mean, each catalog magnitude enters with its normalized fit weight.
-    weights = []
-    for prefix in ('', 'aperture_'):
-        used = np.asarray(table[f'{prefix}used'])
-        weight = np.zeros(len(table))
-        weight[used] = 1 / _standard_errors(table, prefix)[used]**2
-        weights.append(weight[common] / weight.sum())
-    catalog_error = np.asarray(table['mag_catalog_err'])[common]
-    shared_variance = np.sum(weights[0] * weights[1] * catalog_error**2)
-    return float(np.sqrt(max(0., psf_error**2 + aperture_error**2 - 2 * shared_variance)))
-
-
 # Fit the magnitude offset with uncertainty weights from independent measurements.
 def fit_zeropoint(table, starting_zp, *, clip_sigma=3, prefix=''):
     delta = np.asarray(table['mag_catalog'] - table[f'{prefix}mag_input'])
@@ -61,11 +45,12 @@ def fit_zeropoint(table, starting_zp, *, clip_sigma=3, prefix=''):
         keep = ~sigma_clip(delta[indices], sigma=clip_sigma, maxiters=4, stdfunc=mad_std).mask
         used[indices[keep]] = True
     table[f'{prefix}used'] = used
-    table.meta.update({f'{prefix}residual_rms_mag': np.nan, f'{prefix}reduced_chi2': np.nan})
+    table[f'{prefix}zp_shift_mag'] = np.zeros(len(table))
+    table.meta.update({f'{prefix}residual_rms_mag': np.nan, f'{prefix}reduced_chi2': np.nan,
+                       f'{prefix}effective_standards': np.nan})
     if used.sum() < MIN_STANDARDS:
         table[f'{prefix}residual_mag'] = np.full(len(table), np.nan)
         return None, None
-    # Report the formal weighted uncertainty scaled upward if the residuals demand it.
     weights = 1 / sigma[used]**2
     offset = np.average(delta[used], weights=weights)
     table[f'{prefix}residual_mag'] = -delta + offset
@@ -73,7 +58,12 @@ def fit_zeropoint(table, starting_zp, *, clip_sigma=3, prefix=''):
     reduced = float(np.sum(weights * residual**2) / (used.sum() - 1))
     table.meta.update({f'{prefix}residual_rms_mag': float(np.sqrt(np.mean(residual**2))),
                        f'{prefix}reduced_chi2': reduced})
-    return float(starting_zp + offset), float(np.sqrt(max(1., reduced) / weights.sum()))
+
+    # Record how far the zeropoint moves without each star. Their quadrature sum is its uncertainty.
+    share = weights / weights.sum()
+    table[f'{prefix}zp_shift_mag'][used] = share * residual / (1 - share)
+    table.meta[f'{prefix}effective_standards'] = float(1 / np.sum(share**2))
+    return float(starting_zp + offset), float(np.linalg.norm(table[f'{prefix}zp_shift_mag']))
 
 
 # Fit both estimators independently and compare only standards used in both fits.
@@ -98,7 +88,9 @@ def fit_methods(table, starting_zp, *, clip_sigma=3):
     residual[common] = table['aperture_residual_mag'][common] - table['residual_mag'][common]
     table['aperture_minus_psf_mag'] = residual
     scatter = float(np.std(residual[common], ddof=1)) if common.sum() > 1 else np.nan
-    difference_error = _difference_error(table, psf_error, aperture_error, common)
+    # Remove each star from both fits together, so scatter common to the two methods cancels.
+    difference_error = (float(np.linalg.norm(table['aperture_zp_shift_mag'] - table['zp_shift_mag']))
+                        if np.isfinite(difference) else np.nan)
     table.meta.update({'aperture_fitted_zp': aperture_zp, 'aperture_fitted_zp_err': aperture_error,
                        'aperture_minus_psf_zp': difference, 'aperture_minus_psf_zp_err': difference_error,
                        'psf_zp_10fwhm': psf_reference,
@@ -138,13 +130,13 @@ def report_comparison(table, report):
         report('10 FWHM comparison unavailable: missing PSF growth correction.')
         return
 
-    # A shared growth correction cancels in the difference. Formal errors condition on the curve.
+    # A shared growth correction cancels in the difference. The errors condition on the curve.
     error = table.meta['aperture_minus_psf_zp_10fwhm_err']
     reference = quantity(table.meta['psf_zp_10fwhm'], table.meta['fitted_zp_err'])
     report(f'At 10 FWHM: PSF ZP {reference}, aperture ZP {quantity(zp, table.meta["aperture_fitted_zp_err"])}.')
     report(f'Aperture minus PSF zeropoint at 10 FWHM: {measurement(difference, error)} mag.')
     if abs(difference) > 2 * error:
-        report('WARNING: aperture and PSF zeropoints at 10 FWHM differ by more than twice the formal uncertainty (2σ).')
+        report('WARNING: aperture and PSF zeropoints at 10 FWHM differ by more than twice their uncertainty (2σ).')
 
 
 # Render the fit and residuals using exactly the rows reported by calibration.

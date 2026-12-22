@@ -1,6 +1,6 @@
 # photpie
 
-**Version 4.3.1** · **Author Andrea Rossi** · [MIT License](LICENSE)
+**Version 4.3.2** · **Author Andrea Rossi** · [MIT License](LICENSE)
 
 PSF and aperture photometry, photometric calibration, source subtraction, and
 3, 5, and 10σ limiting magnitudes for FITS images.
@@ -126,15 +126,21 @@ starting and fitted aperture zeropoints, with the aperture correction when avail
   local pixel uncertainty.
 - The PSF zeropoint fits raw PSF magnitudes. The aperture zeropoint uses
   standards measured at 2 FWHM and corrected to 10 FWHM. Both fits combine
-  catalog and measurement errors. The 2σ warning compares both scales at
+  catalog and measurement errors in the weights. The zeropoint error is the
+  quadrature sum of the shifts caused by removing one standard at a time
+  (`zp_shift_mag`), with the clipped selection held fixed. It excludes
+  systematic errors common to all standards. It can be too small when
+  `effective_standards`, the number implied by the weights, is about 10 or
+  lower, especially below 5. The 2σ warning compares both scales at
   10 FWHM. For a stellar growth correction `C = m(10 FWHM) − m(PSFNORM)`,
   the comparison uses `ZP_PSF,10 = fitted_zp − C`. The aperture fit already
   uses corrected magnitudes. Use the original `fitted_zp` for injection.
 - The summary retains the raw difference and adds `psf_zp_10fwhm`,
-  `aperture_minus_psf_zp_10fwhm` and its formal error. This error accounts
-  for shared catalog errors. The common growth correction cancels for
-  matching radii. For different radii the growth curve is treated as fixed.
-  Image-measurement covariance is unavailable.
+  `aperture_minus_psf_zp_10fwhm` and its error. This error removes each
+  star from both fits together, so scatter common to both methods
+  largely cancels when the weights are similar.
+  The common growth correction cancels for matching radii. For different
+  radii the growth curve is treated as fixed.
 - New calibration tables save the PSF correction. For older tables keep
   the matching `psf.fits` and, for custom radii, `aperture_corrections.ecsv`
   alongside the table. If the required correction is unavailable, the

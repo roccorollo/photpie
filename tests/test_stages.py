@@ -423,9 +423,12 @@ class StageTests(unittest.TestCase):
     # Compare independently calibrated standards with a known raw normalization difference.
     def test_independent_zeropoints(self):
         mag = np.arange(16., 21.)
-        table = Table({'mag_catalog': mag, 'mag_catalog_err': [.02] * 5,
+        # Scatter shared by both methods must cancel in their difference, unlike aperture scatter.
+        shared = np.array([.02, -.01, 0., .01, -.02])
+        separate = np.array([.01, -.02, .02, -.02, .01])
+        table = Table({'mag_catalog': mag + shared, 'mag_catalog_err': [.02] * 5,
                        'mag_input': mag - .25, 'mag_input_err': [.02] * 5, 'eligible': [True] * 5,
-                       'aperture_mag_input': mag - .3125, 'aperture_mag_input_err': [.02] * 5,
+                       'aperture_mag_input': mag - .3125 + separate, 'aperture_mag_input_err': [.02] * 5,
                        'aperture_eligible': [True] * 5})
         # A known correction converts the PSF zeropoint to the same reference.
         table.meta.update(aperture_correction_mag=-.0625, psf_correction_mag=-.0625)
@@ -433,9 +436,11 @@ class StageTests(unittest.TestCase):
         self.assertAlmostEqual(psf_zp, 25.25)
         self.assertAlmostEqual(aperture_zp, 25.3125)
         self.assertAlmostEqual(table.meta['aperture_minus_psf_zp'], .0625)
-        self.assertAlmostEqual(psf_error, np.hypot(.02, .02) / np.sqrt(5))
-        self.assertAlmostEqual(table.meta['paired_scatter_mag'], 0.)
-        np.testing.assert_allclose(table['aperture_minus_psf_mag'], 0., atol=1e-12)
+        # Removing one of five equal weights moves the mean by a quarter of its residual.
+        self.assertAlmostEqual(psf_error, np.linalg.norm(shared) / 4)
+        self.assertAlmostEqual(table.meta['effective_standards'], 5.)
+        self.assertAlmostEqual(table.meta['paired_scatter_mag'], np.std(separate, ddof=1))
+        np.testing.assert_allclose(table['aperture_minus_psf_mag'], separate, atol=1e-12)
         messages = []
         calibration.report_comparison(table, messages.append)
         self.assertAlmostEqual(table.meta['psf_zp_10fwhm'], aperture_zp)
@@ -448,9 +453,7 @@ class StageTests(unittest.TestCase):
         self.assertTrue(np.isnan(table.meta['aperture_minus_psf_zp_10fwhm']))
         table.meta['psf_correction_mag'] = 0.
         calibration.fit_methods(table, 25.)
-        # Catalog errors cancel for identical weights, leaving two measurement variances.
-        expected = np.sqrt(2 * .02**2 / 5)
-        self.assertAlmostEqual(table.meta['aperture_minus_psf_zp_err'], expected)
+        self.assertAlmostEqual(table.meta['aperture_minus_psf_zp_err'], np.linalg.norm(separate) / 4)
         # Check both signs and the strict boundary independently of fit rounding.
         table.meta['aperture_minus_psf_zp_10fwhm_err'] = .0625
         for significance in (-2.5, -2., -1.5, 1.5, 2., 2.5):
@@ -460,21 +463,44 @@ class StageTests(unittest.TestCase):
                 calibration.report_comparison(table, messages.append)
                 self.assertEqual(any(message.startswith('WARNING:') for message in messages),
                                  abs(significance) > 2.)
-        table['mag_input_err'] = np.full(len(table), .2)
-        table['aperture_mag_input_err'] = np.full(len(table), .2)
+        # Compare the same offset with larger scatter and a smaller offset with less scatter.
+        table['aperture_mag_input'] = mag - .3125 + 5 * separate
         calibration.fit_methods(table, 25.)
         messages.clear()
         calibration.report_comparison(table, messages.append)
         self.assertFalse(any(message.startswith('WARNING:') for message in messages))
-        table['mag_input_err'] = np.full(len(table), .001)
-        table['aperture_mag_input_err'] = np.full(len(table), .001)
-        table['aperture_mag_input'] = mag - .25 - .0078125
+        table['aperture_mag_input'] = mag - .25 - .0078125 + .1 * separate
         psf_zp, psf_error, _ = calibration.fit_methods(table, 25.)
         messages.clear()
         calibration.report_comparison(table, messages.append)
         self.assertTrue(messages[-1].startswith('WARNING:'))
         table['aperture_mag_input'] = np.full(len(table), np.nan)
         self.assertEqual(calibration.fit_methods(table, 25.), (psf_zp, psf_error, None))
+
+    # Compare saved shifts and both errors with explicit refits that leave out one standard.
+    def test_zeropoint_leave_one_out(self):
+        psf_delta = np.array([.04, -.05, .06, -.03, .02])
+        aperture_delta = np.array([.05, -.03, .01, -.06, .04])
+        sigma = np.array([.001, .01, .01, .02, .02])
+        table = Table({'mag_catalog': np.full(5, 18.), 'mag_catalog_err': np.zeros(5),
+                       'mag_input': 18. - psf_delta, 'mag_input_err': sigma, 'eligible': [True] * 5,
+                       'aperture_mag_input': 18. - aperture_delta, 'aperture_mag_input_err': sigma[::-1],
+                       'aperture_eligible': [False, True, True, True, True]})
+        calibration.fit_methods(table, 25., clip_sigma=100)
+
+        # The first star dominates only the PSF fit, so its shift must remain in the difference.
+        # Refit without each used star. An unused standard cannot move the aperture zeropoint.
+        def shifts(delta, error, used):
+            mean = np.average(delta[used], weights=error[used]**-2)
+            return np.array([np.average(delta[keep], weights=error[keep]**-2) - mean
+                             for keep in (used & (np.arange(5) != i) for i in range(5))])
+
+        psf_shift = shifts(psf_delta, sigma, np.ones(5, bool))
+        aperture_shift = shifts(aperture_delta, sigma[::-1], np.arange(5) > 0)
+        np.testing.assert_allclose(table['zp_shift_mag'], psf_shift, atol=1e-12)
+        np.testing.assert_allclose(table['aperture_zp_shift_mag'], aperture_shift, atol=1e-12)
+        self.assertAlmostEqual(table.meta['fitted_zp_err'], np.linalg.norm(psf_shift))
+        self.assertAlmostEqual(table.meta['aperture_minus_psf_zp_err'], np.linalg.norm(aperture_shift - psf_shift))
 
     # Ignore subthreshold neighbors while keeping real close pairs and single-star fields.
     def test_nearest_significant_neighbor(self):
